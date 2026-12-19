@@ -3,11 +3,8 @@ name = "Veinminer"
 version = "0.1.0"
 description = "Template Horizon mod: hold sneak to vein-mine connected ores and logs."
 authors = ["Horizon"]
-# A native mod: Rust in src/, compiled by the launcher against the game build [native] pins, beside data/ and assets/.
-# To build as a sandboxed WebAssembly mod instead, remove [native], add `[package.metadata.horizon] sdk = "..."` to Cargo.toml, and run `cargo horizon-mod build --wasm`.
 api = "0.2"
 side = "server"
-# registries: "May add blocks, items, mob effects and entity types to your worlds".
 capabilities = ["registries"]
 
 [native]
