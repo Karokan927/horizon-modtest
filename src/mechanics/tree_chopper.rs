@@ -1,4 +1,4 @@
-pub fn veinminer_tree_chop(
+pub fn modular_tree_chop(
     game: &mut crate::game::Game<'_>,
     pos: [i32; 3],
 ) {

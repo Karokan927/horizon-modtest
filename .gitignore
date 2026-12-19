@@ -1,3 +1,7 @@
 /target
 /.horizon
 /mod.wasm
+mod_api_cheatsheet.txt
+native_recipes_ref.txt
+native_panel_ref.txt
+native_panel_recipes_ref.txt
