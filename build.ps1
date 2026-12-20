@@ -117,6 +117,41 @@ bindings = [
   { name = "game", ty = "&mut crate::game::Game<'_>", value = "&mut *self" },
   { name = "right", ty = "bool", value = "right" },
 ]
+[[injection]]
+id = "recipe_panel_block_press"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::Game<'_>::native_screen_mouse_button_pressed_pre"
+helper = "hook_block_mouse.rs"
+bindings = [
+  { name = "game", ty = "&crate::game::Game<'_>", value = "self" },
+  { name = "button", ty = "i32", value = "button" },
+  { name = "canceled", ty = "&mut bool", value = "canceled" },
+]
+
+
+[[injection]]
+id = "recipe_panel_block_release"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::Game<'_>::native_screen_mouse_button_released_pre"
+helper = "hook_block_release.rs"
+
+bindings = [
+  { name = "game", ty = "&crate::game::Game<'_>", value = "self" },
+  { name = "canceled", ty = "&mut bool", value = "canceled" },
+]
+
+[[injection]]
+id = "recipe_panel_tooltip_pre"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::Game<'_>::native_tooltip_render_pre"
+helper = "hook_tooltip_pre.rs"
+bindings = [
+  { name = "game", ty = "&mut crate::game::Game<'_>", value = "&mut *self" },
+  { name = "batch", ty = "&mut horizon_client::hud::HudBatch", value = "batch" },
+  { name = "x", ty = "f32", value = "x" },
+  { name = "y", ty = "f32", value = "y" },
+  { name = "cancel", ty = "&mut bool", value = "cancel" },
+]
 
 "@
 [System.IO.File]::WriteAllText((Join-Path $mixinDir "horizon-mixin.toml"), $mixinToml)
@@ -169,7 +204,38 @@ fn call_recipe_panel_press(
 }
 '@
 [System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_panel_press.rs"), $hookPanelPress)
+$hookBlockMouse = @'
+fn call_block_mouse(
+    game: &crate::game::Game<'_>,
+    button: i32,
+    canceled: &mut bool,
+) {
+    crate::game::recipe_panel_logic::on_screen_mouse_pre(game, button, canceled);
+}
+'@
+[System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_block_mouse.rs"), $hookBlockMouse)
 
+$hookBlockRelease = @'
+fn call_block_release(
+    game: &crate::game::Game<'_>,
+    canceled: &mut bool,
+) {
+    crate::game::recipe_panel_logic::on_screen_mouse_release_pre(game, canceled);
+}
+'@
+[System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_block_release.rs"), $hookBlockRelease)
+$hookTooltipPre = @'
+fn call_recipe_panel_tooltip_pre(
+    game: &mut crate::game::Game<'_>,
+    batch: &mut horizon_client::hud::HudBatch,
+    x: f32,
+    y: f32,
+    cancel: &mut bool,
+) {
+    crate::game::recipe_panel_logic::on_tooltip_render_pre(game, batch, x, y, cancel);
+}
+'@
+[System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_tooltip_pre.rs"), $hookTooltipPre)
 
 
 

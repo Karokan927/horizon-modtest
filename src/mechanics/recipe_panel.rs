@@ -11,6 +11,9 @@ static FREE_MODE: AtomicBool = AtomicBool::new(false);
 
 static SHOWN_ITEMS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static CURRENT_QUERY: Mutex<String> = Mutex::new(String::new());
+static OWN_TOOLTIP: AtomicBool = AtomicBool::new(false);
+
+
 
 #[derive(Clone)]
 struct CenterRecipe {
@@ -26,6 +29,62 @@ struct CenterRecipe {
 struct RecipeModalState {
     history: Vec<(String, Vec<CenterRecipe>, usize)>,
 }
+pub fn is_cursor_over_ui(game: &crate::game::Game<'_>, batch: &HudBatch, x: f32, y: f32) -> bool {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return false;
+    }
+    let over_left = LEFT_PANEL_OPEN.load(Ordering::Relaxed)
+        && inside((x, y), left_panel_rect(game, batch));
+    let over_modal = RECIPE_MODAL
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|m| !m.history.is_empty()))
+        .unwrap_or(false)
+        && inside((x, y), center_modal_rect(batch));
+    over_left || over_modal
+}
+pub fn on_screen_mouse_pre(game: &crate::game::Game<'_>, button: i32, canceled: &mut bool) {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(r) = game.renderer.as_ref() else {
+        return;
+    };
+    let batch = HudBatch::new([r.config.width, r.config.height]);
+    if is_cursor_over_ui(game, &batch, game.cursor.0, game.cursor.1) {
+        *canceled = true;
+        // GLFW_MOUSE_BUTTON_LEFT = 0, GLFW_MOUSE_BUTTON_RIGHT = 1
+        let code = if button == 1 { 2 } else { 1 };
+        PENDING_CLICK.store(code, Ordering::Relaxed);
+    }
+}
+pub fn on_screen_mouse_release_pre(game: &crate::game::Game<'_>, canceled: &mut bool) {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(r) = game.renderer.as_ref() else {
+        return;
+    };
+    let batch = HudBatch::new([r.config.width, r.config.height]);
+    if is_cursor_over_ui(game, &batch, game.cursor.0, game.cursor.1) {
+        *canceled = true;
+    }
+}
+pub fn on_tooltip_render_pre(
+    game: &crate::game::Game<'_>,
+    batch: &HudBatch,
+    x: f32,
+    y: f32,
+    cancel: &mut bool,
+) {
+    if OWN_TOOLTIP.load(Ordering::Relaxed) {
+        return;
+    }
+    if is_cursor_over_ui(game, batch, x, y) {
+        *cancel = true;
+    }
+}
+
 
 static RECIPE_MODAL: Mutex<Option<RecipeModalState>> = Mutex::new(None);
 
@@ -60,9 +119,42 @@ fn refresh_panel(game: &mut crate::game::Game<'_>) {
     game.native_panel_items("recipes", stacks);
 }
 
+use std::sync::atomic::AtomicU32;
+static PLAYING_TICKS: AtomicU32 = AtomicU32::new(0);
+use std::sync::atomic::AtomicU8;
+// 0 = нет клика, 1 = ЛКМ, 2 = ПКМ
+static PENDING_CLICK: AtomicU8 = AtomicU8::new(0);
+
+
 pub fn on_tick(game: &mut crate::game::Game<'_>) {
+    // `native_tick` fires in every Game, including the windowless server Game in
+    // single player. Its tick must not consume PENDING_CLICK set by the client's
+    // mouse handler, otherwise the queued click is lost and the next click works.
+    if game.renderer.is_none() {
+        return;
+    }
+
+    let click = PENDING_CLICK.swap(0, Ordering::Relaxed);
+    if click != 0 {
+        let _ = on_mouse_press(game, click == 2);
+    }
+
     if !ENABLED.load(Ordering::Relaxed) {
         return;
+    }
+
+    if game.screen == crate::game::Screen::Playing {
+        // Закрываем окно только если игрок действительно в игре больше 3 тиков (а не в момент клика)
+        if PLAYING_TICKS.fetch_add(1, Ordering::Relaxed) > 3 {
+            if let Ok(mut guard) = RECIPE_MODAL.lock()
+                && let Some(modal) = guard.as_mut()
+            {
+                modal.history.clear();
+            }
+            LEFT_PANEL_OPEN.store(false, Ordering::Relaxed);
+        }
+    } else {
+        PLAYING_TICKS.store(0, Ordering::Relaxed);
     }
 
     if !INITIALIZED.load(Ordering::Relaxed) && game.made_recipes().is_some() {
@@ -70,6 +162,8 @@ pub fn on_tick(game: &mut crate::game::Game<'_>) {
         refresh_panel(game);
     }
 }
+
+
 
 
 pub fn on_panel_event(
@@ -229,8 +323,8 @@ fn left_panel_rect(game: &crate::game::Game<'_>, batch: &HudBatch) -> [f32; 4] {
 }
 
 fn center_modal_rect(batch: &HudBatch) -> [f32; 4] {
-    let w = 176.0;
-    let h = 136.0;
+    let w = 240.0;
+    let h = 170.0;
     let x = ((batch.width - w) / 2.0).floor();
     let y = ((batch.height - h) / 2.0).floor();
     [x, y, w, h]
@@ -255,6 +349,8 @@ pub fn on_mouse_press(game: &mut crate::game::Game<'_>, right: bool) -> bool {
     };
     let batch = HudBatch::new([r.config.width, r.config.height]);
     let cursor = game.cursor;
+
+
 
     if !right
         && let Some(gear) = settings_gear_rect(game, &batch)
@@ -294,12 +390,6 @@ pub fn on_mouse_press(game: &mut crate::game::Game<'_>, right: bool) -> bool {
         let [mx, my, mw, mh] = m;
         if inside(cursor, m) {
             handled_modal = true;
-            if !right && inside(cursor, [mx + 8.0, my + 8.0, 42.0, 16.0]) {
-                modal.history.pop();
-                game.audio
-                    .play("minecraft:ui.button.click", None, 0.25, 1.0);
-                return true;
-            }
             if !right && inside(cursor, [mx + mw - 22.0, my + 8.0, 14.0, 16.0]) {
                 modal.history.clear();
                 game.audio
@@ -324,7 +414,7 @@ pub fn on_mouse_press(game: &mut crate::game::Game<'_>, right: bool) -> bool {
             }
 
             if let Some(rec) = recipes.get(*page) {
-                let grid_x = mx + 24.0;
+                let grid_x = mx + 34.0;
                 let grid_y = my + 50.0;
                 for (idx, opts) in rec.slots.iter().enumerate() {
                     let Some((first_id, _)) = opts.first() else {
@@ -360,12 +450,19 @@ pub fn on_draw_overlay(game: &mut crate::game::Game<'_>, batch: &mut HudBatch) {
 
     let cursor = game.cursor;
 
+
     if LEFT_PANEL_OPEN.load(Ordering::Relaxed) {
         let [lx, ly, lw, lh] = left_panel_rect(game, batch);
         let atlas = &game.gui.atlas;
-        horizon_client::ui::nine_slice(batch, atlas, "gui/sprites/widget/button", lx, ly, lw, lh, u32::MAX);
-        batch.fill(atlas, lx + 2.0, ly + 2.0, lw - 4.0, lh - 4.0, rgba(20, 22, 28, 235));
-        batch.text(atlas, "Настройки панели", lx + 8.0, ly + 8.0, u32::MAX, true);
+        // Ванильный объёмный фон инвентаря (#C6C6C6)
+        batch.fill(atlas, lx, ly, lw, lh, rgba(198, 198, 198, 255));
+        batch.fill(atlas, lx, ly, lw, 2.0, rgba(255, 255, 255, 255));
+        batch.fill(atlas, lx, ly, 2.0, lh, rgba(255, 255, 255, 255));
+        batch.fill(atlas, lx, ly + lh - 2.0, lw, 2.0, rgba(85, 85, 85, 255));
+        batch.fill(atlas, lx + lw - 2.0, ly, 2.0, lh, rgba(85, 85, 85, 255));
+        // Тёмно-серый ванильный текст заголовка (#404040) без тени
+        batch.text(atlas, "Настройки панели", lx + 8.0, ly + 8.0, rgba(64, 64, 64, 255), false);
+
 
         let is_free = FREE_MODE.load(Ordering::Relaxed);
         let [bx, by, bw, bh] = [lx + 8.0, ly + 24.0, lw - 16.0, 20.0];
@@ -390,26 +487,24 @@ pub fn on_draw_overlay(game: &mut crate::game::Game<'_>, batch: &mut HudBatch) {
     if let Some(((title, recipes, page), depth)) = modal_snapshot
         && let Some(rec) = recipes.get(page)
     {
-        let [mx, my, mw, mh] = center_modal_rect(batch);
+                let [mx, my, mw, mh] = center_modal_rect(batch);
         let atlas = &game.gui.atlas;
 
-        batch.fill(atlas, mx, my, mw, mh, rgba(18, 20, 26, 245));
-        batch.fill(atlas, mx, my, mw, 1.0, rgba(120, 130, 150, 255));
-        batch.fill(atlas, mx, my + mh - 1.0, mw, 1.0, rgba(120, 130, 150, 255));
-        batch.fill(atlas, mx, my, 1.0, mh, rgba(120, 130, 150, 255));
-        batch.fill(atlas, mx + mw - 1.0, my, 1.0, mh, rgba(120, 130, 150, 255));
+        // 1. Внешняя чёрная рамка (1px) как у ванильного окна инвентаря
+        batch.fill(atlas, mx, my, mw, 1.0, rgba(0, 0, 0, 255));
+        batch.fill(atlas, mx, my + mh - 1.0, mw, 1.0, rgba(0, 0, 0, 255));
+        batch.fill(atlas, mx, my, 1.0, mh, rgba(0, 0, 0, 255));
+        batch.fill(atlas, mx + mw - 1.0, my, 1.0, mh, rgba(0, 0, 0, 255));
 
-        let [rx, ry, rw, rh] = [mx + 8.0, my + 8.0, 42.0, 16.0];
-        let back_sprite = if inside(cursor, [rx, ry, rw, rh]) {
-            "gui/sprites/widget/button_highlighted"
-        } else {
-            "gui/sprites/widget/button"
-        };
-        horizon_client::ui::nine_slice(batch, atlas, back_sprite, rx, ry, rw, rh, u32::MAX);
-        let back_text = if depth > 1 { "Назад" } else { "Закрыть" };
-        batch.text(atlas, back_text, rx + 4.0, ry + 4.0, u32::MAX, true);
+        // 2. Основной светло-серый фон (#C6C6C6) и объёмная фаска внутри рамки
+        batch.fill(atlas, mx + 1.0, my + 1.0, mw - 2.0, mh - 2.0, rgba(198, 198, 198, 255));
+        batch.fill(atlas, mx + 1.0, my + 1.0, mw - 2.0, 2.0, rgba(255, 255, 255, 255));
+        batch.fill(atlas, mx + 1.0, my + 1.0, 2.0, mh - 2.0, rgba(255, 255, 255, 255));
+        batch.fill(atlas, mx + 1.0, my + mh - 3.0, mw - 2.0, 2.0, rgba(85, 85, 85, 255));
+        batch.fill(atlas, mx + mw - 3.0, my + 1.0, 2.0, mh - 2.0, rgba(85, 85, 85, 255));
 
-                let [cx, cy, cw, ch] = [mx + mw - 22.0, my + 8.0, 14.0, 16.0];
+        // 3. Только кнопка закрытия "X" (кнопка "Назад/Закрыть" полностью удалена)
+        let [cx, cy, cw, ch] = [mx + mw - 22.0, my + 8.0, 14.0, 16.0];
         let close_sprite = if inside(cursor, [cx, cy, cw, ch]) {
             "gui/sprites/widget/button_highlighted"
         } else {
@@ -418,8 +513,8 @@ pub fn on_draw_overlay(game: &mut crate::game::Game<'_>, batch: &mut HudBatch) {
         horizon_client::ui::nine_slice(batch, atlas, close_sprite, cx, cy, cw, ch, u32::MAX);
         batch.text(atlas, "X", cx + 4.0, cy + 4.0, u32::MAX, true);
 
-        // Обрезаем слишком длинное название предмета, чтобы не наезжало на крестик
-        let max_title_w = mw - 82.0;
+        // 4. Заголовок предмета слева (тёмно-серый ванильный цвет #404040 без тени)
+        let max_title_w = mw - 38.0;
         let shown_title = if atlas.font.fit(&title, max_title_w) >= title.chars().count() {
             title.clone()
         } else {
@@ -427,14 +522,23 @@ pub fn on_draw_overlay(game: &mut crate::game::Game<'_>, batch: &mut HudBatch) {
             let kept: String = title.chars().take(fit).collect();
             format!("{}...", kept.trim_end())
         };
-        batch.text(atlas, &shown_title, mx + 54.0, my + 12.0, u32::MAX, true);
+        batch.text(atlas, &shown_title, mx + 10.0, my + 12.0, rgba(64, 64, 64, 255), false);
 
-        batch.text(atlas, &format!("Станция: {}", rec.station_name), mx + 28.0, my + 32.0, rgba(255, 220, 100, 255), true);
+        // 5. Подпись станции крафта (тёмный контрастный цвет без тени)
+        batch.text(
+            atlas,
+            &format!("Станция: {}", rec.station_name),
+            mx + 28.0,
+            my + 32.0,
+            rgba(64, 64, 64, 255),
+            false,
+        );
         let station_stack = ItemStack { item: rec.station_item.into(), count: 1, damage: 0, extra: None };
         game.draw_item(batch, &station_stack, mx + 8.0, my + 28.0);
 
+
         // Всегда рисуем ровную сетку 3x3 (для верстака) и фиксируем стрелку по центру
-        let grid_x = mx + 24.0;
+        let grid_x = mx + 34.0;
         let grid_y = my + 50.0;
         let mut hovered_tooltip: Option<ItemStack> = None;
 
@@ -464,7 +568,12 @@ pub fn on_draw_overlay(game: &mut crate::game::Game<'_>, batch: &mut HudBatch) {
         // Ровная стрелка справа от сетки 3x3 и слот результата с подсветкой
         let arrow_x = grid_x + 54.0 + 8.0;
         let arrow_y = grid_y + 18.0;
-        batch.sprite(&game.gui.atlas, "gui/sprites/container/furnace/burn_progress", arrow_x, arrow_y);
+        // Тёмная контрастная подложка под стрелку, чтобы она не сливалась с серым фоном
+        batch.fill(&game.gui.atlas, arrow_x, arrow_y + 5.0, 14.0, 5.0, rgba(85, 85, 85, 255));
+        batch.fill(&game.gui.atlas, arrow_x + 14.0, arrow_y + 2.0, 3.0, 11.0, rgba(85, 85, 85, 255));
+        batch.fill(&game.gui.atlas, arrow_x + 17.0, arrow_y + 4.0, 3.0, 7.0, rgba(85, 85, 85, 255));
+        batch.fill(&game.gui.atlas, arrow_x + 20.0, arrow_y + 6.0, 2.0, 3.0, rgba(85, 85, 85, 255));
+
 
         let res_x = arrow_x + 28.0;
         let res_y = grid_y + 18.0;
@@ -478,23 +587,39 @@ pub fn on_draw_overlay(game: &mut crate::game::Game<'_>, batch: &mut HudBatch) {
             }
         }
 
-        if recipes.len() > 1 {
+               if recipes.len() > 1 {
             let atlas = &game.gui.atlas;
             let page_label = format!("Рецепт {}/{}", page + 1, recipes.len());
-            batch.text(atlas, &page_label, mx + 62.0, my + mh - 18.0, u32::MAX, true);
+            batch.text(atlas, &page_label, mx + 62.0, my + mh - 18.0, rgba(64, 64, 64, 255), false);
             if page > 0 {
-                horizon_client::ui::nine_slice(batch, atlas, "gui/sprites/widget/button", mx + 8.0, my + mh - 22.0, 20.0, 16.0, u32::MAX);
+                let prev_rect = [mx + 8.0, my + mh - 22.0, 20.0, 16.0];
+                let prev_sprite = if inside(cursor, prev_rect) {
+                    "gui/sprites/widget/button_highlighted"
+                } else {
+                    "gui/sprites/widget/button"
+                };
+                horizon_client::ui::nine_slice(batch, atlas, prev_sprite, prev_rect[0], prev_rect[1], prev_rect[2], prev_rect[3], u32::MAX);
                 batch.text(atlas, "<", mx + 15.0, my + mh - 18.0, u32::MAX, true);
             }
             if page + 1 < recipes.len() {
-                horizon_client::ui::nine_slice(batch, atlas, "gui/sprites/widget/button", mx + mw - 28.0, my + mh - 22.0, 20.0, 16.0, u32::MAX);
+                let next_rect = [mx + mw - 28.0, my + mh - 22.0, 20.0, 16.0];
+                let next_sprite = if inside(cursor, next_rect) {
+                    "gui/sprites/widget/button_highlighted"
+                } else {
+                    "gui/sprites/widget/button"
+                };
+                horizon_client::ui::nine_slice(batch, atlas, next_sprite, next_rect[0], next_rect[1], next_rect[2], next_rect[3], u32::MAX);
                 batch.text(atlas, ">", mx + mw - 21.0, my + mh - 18.0, u32::MAX, true);
             }
         }
 
+
         if let Some(tip_stack) = hovered_tooltip {
+            OWN_TOOLTIP.store(true, Ordering::Relaxed);
             game.draw_stack_tooltip(batch, &tip_stack, cursor.0, cursor.1);
+            OWN_TOOLTIP.store(false, Ordering::Relaxed);
         }
+
     }
 }
 
