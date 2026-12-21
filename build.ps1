@@ -39,7 +39,7 @@ $modToml = @"
 id = "$ModId"
 name = "$ModDisplayName"
 version = "$ModVersion"
-description = "Modular pack: Tree Chopper + Recipe Panel."
+description = "Modular pack: Tree Chopper + Recipe Panel + Thirst."
 authors = ["You"]
 api = "0.3"
 side = "server"
@@ -68,6 +68,12 @@ file = "crates/horizon-client/src/game.rs"
 name = "recipe_panel_logic"
 source = "recipe_panel.rs"
 
+[[module]]
+id = "thirst_mod"
+file = "crates/horizon-client/src/game.rs"
+name = "thirst_logic"
+source = "thirst.rs"
+
 [[injection]]
 id = "tree_chop"
 kind = "HEAD"
@@ -76,6 +82,15 @@ helper = "hook_tree_chop.rs"
 bindings = [
   { name = "game", ty = "&mut crate::game::Game<'_>", value = "&mut *self" },
   { name = "pos", ty = "[i32; 3]", value = "pos" },
+]
+
+[[injection]]
+id = "world_reset"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::Game<'_>::native_world_lifecycle"
+helper = "hook_world_reset.rs"
+bindings = [
+  { name = "phase", ty = "crate::mod_api::WorldPhase", value = "phase" },
 ]
 
 [[injection]]
@@ -153,12 +168,65 @@ bindings = [
   { name = "cancel", ty = "&mut bool", value = "cancel" },
 ]
 
+[[injection]]
+id = "thirst_tick"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::Game<'_>::native_player_tick"
+helper = "hook_thirst_tick.rs"
+bindings = [
+  { name = "game", ty = "&mut crate::game::Game<'_>", value = "&mut *self" },
+]
+
+[[injection]]
+id = "thirst_hud"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::Game<'_>::native_gui_layer_post"
+helper = "hook_thirst_hud.rs"
+bindings = [
+  { name = "game", ty = "&mut crate::game::Game<'_>", value = "&mut *self" },
+  { name = "layer", ty = "&str", value = "layer" },
+  { name = "batch", ty = "&mut horizon_client::hud::HudBatch", value = "batch" },
+]
+
+[[injection]]
+id = "thirst_use_item"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::Game<'_>::native_living_entity_use_item_finish"
+helper = "hook_thirst_use_item.rs"
+bindings = [
+  { name = "game", ty = "&mut crate::game::Game<'_>", value = "&mut *self" },
+  { name = "stack", ty = "&horizon_client::items::ItemStack", value = "stack" },
+]
+
+[[injection]]
+id = "thirst_respawn"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::Game<'_>::native_player_respawned"
+helper = "hook_thirst_respawn.rs"
+bindings = [
+  { name = "game", ty = "&mut crate::game::Game<'_>", value = "&mut *self" },
+  { name = "player", ty = "u128", value = "player" },
+  { name = "name", ty = "&str", value = "name" },
+]
+
+[[injection]]
+id = "thirst_water_click"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::Game<'_>::native_right_click_block"
+helper = "hook_thirst_water_click.rs"
+bindings = [
+  { name = "game", ty = "&mut crate::game::Game<'_>", value = "&mut *self" },
+  { name = "pos", ty = "[i32; 3]", value = "pos" },
+  { name = "canceled", ty = "&mut bool", value = "canceled" },
+]
+
 "@
 [System.IO.File]::WriteAllText((Join-Path $mixinDir "horizon-mixin.toml"), $mixinToml)
 
 # 4. Копируем исходники минимодов из src/mechanics/
 Copy-Item -Path (Join-Path (Get-Location) "src\mechanics\tree_chopper.rs") -Destination (Join-Path $mixinDir "tree_chop.rs") -Force
 Copy-Item -Path (Join-Path (Get-Location) "src\mechanics\recipe_panel.rs") -Destination (Join-Path $mixinDir "recipe_panel.rs") -Force
+Copy-Item -Path (Join-Path (Get-Location) "src\mechanics\thirst.rs") -Destination (Join-Path $mixinDir "thirst.rs") -Force
 
 # 5. Генерируем тонкие helper-функции для хуков
 $hookTreeChop = @'
@@ -167,6 +235,14 @@ fn call_tree_chop(game: &mut crate::game::Game<'_>, pos: [i32; 3]) {
 }
 '@
 [System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_tree_chop.rs"), $hookTreeChop)
+
+$hookWorldReset = @'
+fn call_world_reset(phase: crate::mod_api::WorldPhase) {
+    crate::game::thirst_logic::on_world_lifecycle(phase);
+    crate::game::recipe_panel_logic::on_world_lifecycle();
+}
+'@
+[System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_world_reset.rs"), $hookWorldReset)
 
 $hookRecipePanel = @'
 fn call_recipe_panel_tick(game: &mut crate::game::Game<'_>) {
@@ -236,6 +312,56 @@ fn call_recipe_panel_tooltip_pre(
 }
 '@
 [System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_tooltip_pre.rs"), $hookTooltipPre)
+
+$hookThirstTick = @'
+fn call_thirst_tick(game: &mut crate::game::Game<'_>) {
+    crate::game::thirst_logic::on_player_tick(game);
+}
+'@
+[System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_thirst_tick.rs"), $hookThirstTick)
+
+$hookThirstHud = @'
+fn call_thirst_hud(
+    game: &mut crate::game::Game<'_>,
+    layer: &str,
+    batch: &mut horizon_client::hud::HudBatch,
+) {
+    crate::game::thirst_logic::on_gui_layer_post(game, layer, batch);
+}
+'@
+[System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_thirst_hud.rs"), $hookThirstHud)
+
+$hookThirstUseItem = @'
+fn call_thirst_use_item(
+    game: &mut crate::game::Game<'_>,
+    stack: &horizon_client::items::ItemStack,
+) {
+    crate::game::thirst_logic::on_use_item_finish(game, stack);
+}
+'@
+[System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_thirst_use_item.rs"), $hookThirstUseItem)
+
+$hookThirstRespawn = @'
+fn call_thirst_respawn(
+    game: &mut crate::game::Game<'_>,
+    player: u128,
+    name: &str,
+) {
+    crate::game::thirst_logic::on_player_respawned(game, player, name);
+}
+'@
+[System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_thirst_respawn.rs"), $hookThirstRespawn)
+
+$hookThirstWaterClick = @'
+fn call_thirst_water_click(
+    game: &mut crate::game::Game<'_>,
+    pos: [i32; 3],
+    canceled: &mut bool,
+) {
+    crate::game::thirst_logic::on_right_click_block(game, pos, canceled);
+}
+'@
+[System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_thirst_water_click.rs"), $hookThirstWaterClick)
 
 
 
