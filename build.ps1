@@ -24,7 +24,7 @@ New-Item -ItemType Directory -Path $mixinDir -Force | Out-Null
 $nativeJson = @"
 {
   "game": "26.3",
-  "hooks": 1,
+  "hooks": 139,
   "horizon": "280c0ed1227262fda4972902acc7302334e3574d",
   "id": "$ModId",
   "mixins": "0d6b103c70633d8fd9443d8d0acd3aadaacedb06",
@@ -220,6 +220,20 @@ bindings = [
   { name = "canceled", ty = "&mut bool", value = "canceled" },
 ]
 
+[[injection]]
+id = "thirst_water_use"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::Game<'_>::native_interaction_key"
+helper = "hook_thirst_water_use.rs"
+bindings = [
+  { name = "game", ty = "&mut crate::game::Game<'_>", value = "&mut *self" },
+  { name = "button", ty = "i32", value = "button" },
+  { name = "key_mapping", ty = "&str", value = "key_mapping" },
+  { name = "hand", ty = "horizon_client::first_person::Hand", value = "hand" },
+  { name = "swing_hand", ty = "&mut bool", value = "swing_hand" },
+  { name = "canceled", ty = "&mut bool", value = "canceled" },
+]
+
 "@
 [System.IO.File]::WriteAllText((Join-Path $mixinDir "horizon-mixin.toml"), $mixinToml)
 
@@ -239,7 +253,6 @@ fn call_tree_chop(game: &mut crate::game::Game<'_>, pos: [i32; 3]) {
 $hookWorldReset = @'
 fn call_world_reset(phase: crate::mod_api::WorldPhase) {
     crate::game::thirst_logic::on_world_lifecycle(phase);
-    crate::game::recipe_panel_logic::on_world_lifecycle();
 }
 '@
 [System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_world_reset.rs"), $hookWorldReset)
@@ -362,6 +375,22 @@ fn call_thirst_water_click(
 }
 '@
 [System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_thirst_water_click.rs"), $hookThirstWaterClick)
+
+$hookThirstWaterUse = @'
+fn call_thirst_water_use(
+    game: &mut crate::game::Game<'_>,
+    button: i32,
+    key_mapping: &str,
+    hand: horizon_client::first_person::Hand,
+    swing_hand: &mut bool,
+    canceled: &mut bool,
+) {
+    crate::game::thirst_logic::on_interaction_key(
+        game, button, key_mapping, hand, swing_hand, canceled,
+    );
+}
+'@
+[System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_thirst_water_use.rs"), $hookThirstWaterUse)
 
 
 

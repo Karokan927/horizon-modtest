@@ -6,13 +6,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-// Уровень жажды 0..20 (10 капель по 2 единицы) и запас насыщения 0..2.
+// Уровень жажды 0..20 (10 капель по 2 единицы) и запас насыщения 0..6.
 const MAX_THIRST: i32 = 20;
-const MAX_SATURATION: f32 = 2.0;
+const MAX_SATURATION: f32 = 6.0;
 
-// Заметный, «голодный» темп: шаг каждые 8 секунд, при беге вдвое быстрее.
-const BASE_DRAIN_TICKS: u32 = 160;
-const SPRINT_DRAIN_MULTIPLIER: u32 = 2;
+// Одна единица жажды расходуется раз в 30 секунд в покое; бег ускоряет
+// расход в 1.3 раза. Насыщение тратится постепенно и откладывает жажду.
+const BASE_DRAIN_TICKS: f32 = 400.0;
+const SPRINT_DRAIN_MULTIPLIER: f32 = 1.5;
 const DEHYDRATION_INTERVAL: u32 = 80; // 4 секунды между ударами обезвоживания
 const DEHYDRATION_DAMAGE: f32 = 1.0;
 const DEHYDRATION_MIN_HEALTH: f32 = 1.0;
@@ -21,9 +22,10 @@ const INITIAL_THIRST: i32 = MAX_THIRST;
 // Нулевой стартовый запас, чтобы первая же капля уменьшалась без скрытой задержки.
 const INITIAL_SATURATION: f32 = 0.0;
 
-// Глоток воды по правому клику по воде (пустой рукой).
-const DRINK_THIRST: i32 = 4;
-const DRINK_SATURATION: f32 = 0.5;
+// Глоток воды по правому клику по воде (пустой рукой): половина капли
+// жажды, без насыщения.
+const DRINK_THIRST: i32 = 1;
+const DRINK_SATURATION: f32 = 0.0;
 const DRINK_COOLDOWN: Duration = Duration::from_millis(1000);
 
 // Анимация капель при уменьшении шкалы: волна слева направо.
@@ -38,7 +40,7 @@ const DROP_ANIM_TOTAL_MS: u64 =
 struct ThirstState {
     thirst: i32,
     saturation: f32,
-    drain_progress: u32,
+    drain_progress: f32,
     dehydration_ticks: u32,
     last_drop_at: Option<Instant>,
     last_drink_at: Option<Instant>,
@@ -50,7 +52,7 @@ impl Default for ThirstState {
         Self {
             thirst: INITIAL_THIRST,
             saturation: INITIAL_SATURATION,
-            drain_progress: 0,
+            drain_progress: 0.0,
             dehydration_ticks: 0,
             last_drop_at: None,
             last_drink_at: None,
@@ -80,14 +82,9 @@ impl ThirstState {
         };
     }
 
-    /// Списывает одну единицу жажды (сначала буфер насыщения).
+    /// Списывает одну единицу жажды.
     /// Возвращает true, если видимая шкала жажды действительно уменьшилась.
     fn drain_one(&mut self) -> bool {
-        let sat = self.saturation();
-        if sat > 0.0 {
-            self.set_saturation((sat - 1.0).max(0.0));
-            return false;
-        }
         let value = self.thirst();
         if value > 0 {
             self.thirst = value - 1;
@@ -104,6 +101,21 @@ impl ThirstState {
         self.set_saturation(before_saturation + saturation_bonus);
         self.thirst != before_thirst
             || (self.saturation() - before_saturation).abs() > f32::EPSILON
+    }
+
+    /// Fried/dry food takes away saturation; with no saturation left it
+    /// costs one droplet (2 units) of thirst instead.
+    fn consume_dry(&mut self, saturation_cost: f32, now: Instant) {
+        let saturation = self.saturation();
+        if saturation > 0.0 {
+            self.set_saturation((saturation - saturation_cost.max(0.0)).max(0.0));
+        } else {
+            let before = self.thirst();
+            self.thirst = (before - 2).clamp(0, MAX_THIRST);
+            if self.thirst < before {
+                self.last_drop_at = Some(now);
+            }
+        }
     }
 }
 
@@ -123,26 +135,36 @@ fn mark_active(state: &mut ThirstState) {
     state.last_active = ACTIVITY.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
 }
 
-/// Состояние для HUD: сначала по точному UUID, затем по UUID уровня, затем
+/// Ключ состояния игрока: сначала точный UUID, затем UUID уровня, затем
 /// единственная/самая свежая запись (singleplayer и несовпадение UUID).
-fn display_state(game: &crate::game::Game<'_>, acting: u128) -> Option<ThirstState> {
-    let local = game
+fn state_key(game: &crate::game::Game<'_>, acting: u128) -> u128 {
+    let map = players();
+    if map.contains_key(&acting) {
+        return acting;
+    }
+    if let Some(local) = game
         .level
         .player_uuid
-        .map(horizon_client::lan::playerdata::ints_uuid);
-    let map = players();
-    if let Some(state) = map.get(&acting) {
-        return Some(*state);
-    }
-    if let Some(local) = local
-        && let Some(state) = map.get(&local)
+        .map(horizon_client::lan::playerdata::ints_uuid)
+        && map.contains_key(&local)
     {
-        return Some(*state);
+        return local;
     }
-    if map.len() == 1 {
-        return map.values().next().copied();
+    if map.len() == 1
+        && let Some(key) = map.keys().next()
+    {
+        return *key;
     }
-    map.values().max_by_key(|state| state.last_active).copied()
+    map.iter()
+        .max_by_key(|(_, state)| state.last_active)
+        .map(|(key, _)| *key)
+        .unwrap_or(acting)
+}
+
+/// Состояние для HUD по тому же ключу, что и обновления жажды.
+fn display_state(game: &crate::game::Game<'_>, acting: u128) -> Option<ThirstState> {
+    let key = state_key(game, acting);
+    players().get(&key).copied()
 }
 
 /// Очистка состояния при смене/закрытии мира.
@@ -179,16 +201,24 @@ pub fn on_player_tick(game: &mut crate::game::Game<'_>) {
         let state = map.entry(player_id).or_default();
         mark_active(state);
 
-        let step = if sprinting {
+        let rate = if sprinting {
             SPRINT_DRAIN_MULTIPLIER
         } else {
-            1
+            1.0
         };
-        state.drain_progress = state.drain_progress.saturating_add(step);
-        if state.drain_progress >= BASE_DRAIN_TICKS {
-            state.drain_progress -= BASE_DRAIN_TICKS;
-            if state.drain_one() {
-                state.last_drop_at = Some(now);
+        let saturation = state.saturation();
+        if saturation > 0.0 {
+            // Насыщение расходуется постепенно и полностью откладывает
+            // уменьшение жажды, пока не закончится.
+            let used = (rate / BASE_DRAIN_TICKS).min(saturation);
+            state.set_saturation(saturation - used);
+        } else {
+            state.drain_progress += rate;
+            if state.drain_progress >= BASE_DRAIN_TICKS {
+                state.drain_progress -= BASE_DRAIN_TICKS;
+                if state.drain_one() {
+                    state.last_drop_at = Some(now);
+                }
             }
         }
 
@@ -222,30 +252,131 @@ pub fn on_player_respawned(
     players().insert(player, ThirstState::default());
 }
 
-/// Окончание использования предмета (серверный хук): пополняем жажду
-/// обычной бутылкой воды, ломтиком арбуза или тушёными грибами.
+/// Жажда (в единицах шкалы 0..20, капля = 2 единицы) и насыщение для еды
+/// и питья. Неизвестная еда получает значения из своего food-компонента.
+fn consumable_values(
+    game: &crate::game::Game<'_>,
+    stack: &ItemStack,
+) -> Option<(i32, f32)> {
+    match &*stack.item {
+        // Все зелья и бутылочки: 3 капли жажды.
+        "minecraft:potion" | "minecraft:splash_potion" | "minecraft:lingering_potion" => {
+            Some((6, 0.0))
+        }
+        "minecraft:honey_bottle" => Some((6, 1.0)),
+        "minecraft:milk_bucket" => Some((4, 1.0)),
+
+        // Фрукты и овощи: сочные, дают немного насыщения.
+        "minecraft:melon_slice" => Some((3, 1.0)),
+        "minecraft:apple" => Some((2, 0.8)),
+        "minecraft:golden_apple" => Some((4, 2.0)),
+        "minecraft:enchanted_golden_apple" => Some((6, 3.0)),
+        "minecraft:sweet_berries" | "minecraft:glow_berries" => Some((2, 0.4)),
+        "minecraft:chorus_fruit" => Some((2, 0.5)),
+        "minecraft:carrot" => Some((2, 0.5)),
+        "minecraft:golden_carrot" => Some((3, 1.2)),
+        "minecraft:potato" => Some((1, 0.3)),
+        "minecraft:baked_potato" => Some((2, 0.8)),
+        "minecraft:poisonous_potato" => Some((1, 0.1)),
+        "minecraft:beetroot" => Some((1, 0.4)),
+        "minecraft:dried_kelp" => Some((1, 0.5)),
+
+        // Супы и тушёные блюда хорошо утоляют жажду.
+        "minecraft:mushroom_stew" => Some((4, 2.0)),
+        "minecraft:suspicious_stew" => Some((3, 1.0)),
+        "minecraft:rabbit_stew" => Some((5, 2.5)),
+        "minecraft:beetroot_soup" => Some((5, 2.5)),
+
+        // Хлеб и выпечка: мало воды, немного насыщения.
+        "minecraft:bread" => Some((1, 0.8)),
+        "minecraft:cookie" => Some((1, 0.2)),
+        "minecraft:pumpkin_pie" => Some((2, 1.0)),
+        "minecraft:cake" => Some((1, 0.4)),
+
+        // Сырое мясо: немного сочнее готового.
+        "minecraft:beef" | "minecraft:porkchop" | "minecraft:mutton"
+        | "minecraft:chicken" | "minecraft:rabbit" => Some((1, 0.2)),
+
+        // Рыба немного сочнее мяса.
+        "minecraft:cooked_cod" | "minecraft:cooked_salmon" => Some((2, 1.0)),
+        "minecraft:cod" | "minecraft:salmon" | "minecraft:tropical_fish" => Some((2, 0.5)),
+        "minecraft:pufferfish" | "minecraft:rotten_flesh" | "minecraft:spider_eye" => {
+            Some((1, 0.1))
+        }
+
+        _ => {
+            let (nutrition, saturation_modifier) =
+                game.res.items().get(&stack.item)?.food?;
+            let thirst = ((nutrition + 1) / 2).max(1) as i32;
+            let saturation =
+                ((nutrition as f32) * saturation_modifier * 0.2).clamp(0.2, 4.0);
+            Some((thirst, saturation))
+        }
+    }
+}
+
+/// Fried and dry foods: how much saturation eating them takes away instead
+/// of restoring it.
+fn dry_food_saturation_cost(item: &str) -> Option<f32> {
+    match item {
+        "minecraft:cooked_beef" | "minecraft:cooked_porkchop" | "minecraft:cooked_mutton"
+        | "minecraft:cooked_chicken" | "minecraft:cooked_rabbit" => Some(0.5),
+        "minecraft:cooked_cod" | "minecraft:cooked_salmon" => Some(1.0),
+        "minecraft:baked_potato" | "minecraft:bread" => Some(0.8),
+        "minecraft:cookie" => Some(0.2),
+        "minecraft:dried_kelp" => Some(0.5),
+        "minecraft:pumpkin_pie" => Some(1.0),
+        "minecraft:cake" => Some(0.4),
+        _ => None,
+    }
+}
+
+/// Окончание использования предмета (серверный хук): вся еда и питьё
+/// пополняют жажду и/или запас насыщения, а жареная/сухая еда его списывает.
 pub fn on_use_item_finish(game: &mut crate::game::Game<'_>, stack: &ItemStack) {
     if game.mode != GameMode::Survival || game.player.is_none() {
         return;
     }
 
-    let (amount, saturation_bonus) = match &*stack.item {
-        // Только обычная бутылка воды, не вредные/лечебные/пользовательские зелья.
-        "minecraft:potion" if stack.potion() == Some("minecraft:water") => (8, 1.0),
-        // Ломтик арбуза.
-        "minecraft:melon_slice" => (3, 0.25),
-        // Тушёные грибы.
-        "minecraft:mushroom_stew" | "minecraft:suspicious_stew" => (6, 0.5),
-        _ => return,
-    };
-
     let player_id = game.native_acting_id();
+    let key = state_key(game, player_id);
     let mut map = players();
-    let state = map.entry(player_id).or_default();
+    let state = map.entry(key).or_default();
+    if let Some(cost) = dry_food_saturation_cost(&*stack.item) {
+        state.consume_dry(cost, Instant::now());
+        return;
+    }
+
+    let Some((amount, saturation_bonus)) = consumable_values(game, stack) else {
+        return;
+    };
     state.restore(amount, saturation_bonus);
 }
 
-/// Правый клик по воде пустой рукой: игрок пьёт и восстанавливает жажду.
+/// Общий глоток воды: проверяет кулдаун и пополняет жажду. Возвращает true,
+/// если глоток удался (тогда вызывающий запускает замах рукой).
+fn try_drink(game: &mut crate::game::Game<'_>) -> bool {
+    let acting = game.native_acting_id();
+    let now = Instant::now();
+    let key = state_key(game, acting);
+    let mut map = players();
+    let state = map.entry(key).or_default();
+    if state
+        .last_drink_at
+        .is_some_and(|at| now.saturating_duration_since(at) < DRINK_COOLDOWN)
+    {
+        return false;
+    }
+    if !state.restore(DRINK_THIRST, DRINK_SATURATION) {
+        return false;
+    }
+    state.last_drink_at = Some(now);
+    mark_active(state);
+    true
+}
+
+/// Правый клик по блоку с водой пустой рукой: игрок пьёт и восстанавливает
+/// жажду (запасной путь, когда клик дошёл до серверного хука блока).
 pub fn on_right_click_block(
     game: &mut crate::game::Game<'_>,
     pos: [i32; 3],
@@ -270,21 +401,76 @@ pub fn on_right_click_block(
         return;
     }
 
-    let player_id = game.native_acting_id();
-    let now = Instant::now();
-    let mut map = players();
-    let state = map.entry(player_id).or_default();
-    if state
-        .last_drink_at
-        .is_some_and(|at| now.saturating_duration_since(at) < DRINK_COOLDOWN)
-    {
+    if try_drink(game) {
+        game.swing_arm();
+        *canceled = true;
+    }
+}
+
+/// Смотрит ли игрок на воду (или блок с водой) в пределах досягаемости,
+/// не перекрытую твёрдым блоком.
+fn aimed_water(game: &crate::game::Game<'_>) -> bool {
+    let Some((origin, dir)) = game.aim() else {
+        return false;
+    };
+    let reach = game.reach().max(1.0);
+    let limit = match game.pick() {
+        Some(hit) => {
+            let state = game.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
+            if game.res.facts().get(state).waterlogged {
+                return true;
+            }
+            let d: [f64; 3] = std::array::from_fn(|i| hit.point[i] - origin[i]);
+            d.iter().map(|v| v * v).sum::<f64>().sqrt()
+        }
+        None => reach,
+    };
+    let mut t = 0.0;
+    while t <= limit {
+        let b = [
+            (origin[0] + dir[0] * t).floor() as i32,
+            (origin[1] + dir[1] * t).floor() as i32,
+            (origin[2] + dir[2] * t).floor() as i32,
+        ];
+        let state = game.world.block(b[0], b[1], b[2]);
+        let facts = game.res.facts().get(state);
+        if facts.fluid == horizon_client::blocks::Fluid::Water || facts.waterlogged {
+            return true;
+        }
+        t += 0.05;
+    }
+    false
+}
+
+/// Нажатие клавиши взаимодействия: ПКМ пустой рукой по воде — глоток воды
+/// с замахом рукой. Клик отменяется на месте (до отправки на сервер), а
+/// `swing_hand` остаётся true, поэтому игра проигрывает обычный взмах.
+pub fn on_interaction_key(
+    game: &mut crate::game::Game<'_>,
+    button: i32,
+    key_mapping: &str,
+    hand: horizon_client::first_person::Hand,
+    swing_hand: &mut bool,
+    canceled: &mut bool,
+) {
+    if button != 1 || key_mapping != "key.use" || *canceled {
         return;
     }
-    if state.restore(DRINK_THIRST, DRINK_SATURATION) {
-        state.last_drink_at = Some(now);
-        mark_active(state);
-        drop(map);
-        game.swing_arm();
+    if game.mode != GameMode::Survival || game.player.is_none() {
+        return;
+    }
+    if game.player.as_ref().is_some_and(|p| p.health.health() <= 0.0) {
+        return;
+    }
+    let hand_empty = match hand {
+        horizon_client::first_person::Hand::Main => game.inventory[game.selected].is_none(),
+        horizon_client::first_person::Hand::Off => game.offhand.is_none(),
+    };
+    if !hand_empty || !aimed_water(game) {
+        return;
+    }
+    if try_drink(game) {
+        *swing_hand = true;
         *canceled = true;
     }
 }
@@ -323,7 +509,8 @@ fn draw_droplet(batch: &mut HudBatch, atlas: &HudAtlas, x: f32, y: f32, kind: u8
                         }
                     }
                     1 => {
-                        if col <= 4 {
+                        // Пустеет слева: при уменьшении шкалы вода остаётся справа.
+                        if col >= 4 {
                             Some(droplet_water)
                         } else {
                             Some(droplet_empty)

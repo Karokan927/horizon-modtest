@@ -1,7 +1,7 @@
 use horizon_client::hud::{HudBatch, rgba};
 use horizon_client::items::ItemStack;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub static ENABLED: AtomicBool = AtomicBool::new(true);
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
@@ -13,17 +13,16 @@ static SHOWN_ITEMS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static CURRENT_QUERY: Mutex<String> = Mutex::new(String::new());
 static OWN_TOOLTIP: AtomicBool = AtomicBool::new(false);
 
-static RECIPE_MODAL: Mutex<Option<RecipeModalState>> = Mutex::new(None);
-static PLAYING_TICKS: AtomicU32 = AtomicU32::new(0);
-// 0 = нет клика, 1 = ЛКМ, 2 = ПКМ
-static PENDING_CLICK: AtomicU8 = AtomicU8::new(0);
-static LAST_ACTING_ID: Mutex<Option<u128>> = Mutex::new(None);
-
-const MAX_HISTORY: usize = 32;
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|e| e.into_inner())
+struct PendingGive {
+    uuid: u128,
+    item: String,
+    count: u32,
 }
+// Requests from the window's panel are handed to the authoritative server
+// tick, which gives real items to the player's server-side inventory.
+static PENDING_GIVE: Mutex<Vec<PendingGive>> = Mutex::new(Vec::new());
+
+
 
 #[derive(Clone)]
 struct CenterRecipe {
@@ -35,76 +34,24 @@ struct CenterRecipe {
     results: Vec<(String, u32)>,
 }
 
-struct HistoryEntry {
-    title: Arc<str>,
-    recipes: Vec<Arc<CenterRecipe>>,
-    page: usize,
-}
-
 #[derive(Default)]
 struct RecipeModalState {
-    history: Vec<HistoryEntry>,
+    history: Vec<(String, Vec<CenterRecipe>, usize)>,
 }
-
-struct OwnTooltipGuard;
-
-impl OwnTooltipGuard {
-    fn new() -> Self {
-        OWN_TOOLTIP.store(true, Ordering::SeqCst);
-        Self
-    }
-}
-
-impl Drop for OwnTooltipGuard {
-    fn drop(&mut self) {
-        OWN_TOOLTIP.store(false, Ordering::SeqCst);
-    }
-}
-
-fn reset_all_state() {
-    INITIALIZED.store(false, Ordering::Relaxed);
-    LEFT_PANEL_OPEN.store(false, Ordering::Relaxed);
-    FREE_MODE.store(false, Ordering::Relaxed);
-    OWN_TOOLTIP.store(false, Ordering::SeqCst);
-    PLAYING_TICKS.store(0, Ordering::Relaxed);
-    PENDING_CLICK.store(0, Ordering::Relaxed);
-    lock(&SHOWN_ITEMS).clear();
-    lock(&CURRENT_QUERY).clear();
-    *lock(&RECIPE_MODAL) = None;
-}
-
-/// Сброс состояния панели при смене/закрытии мира.
-pub fn on_world_lifecycle() {
-    reset_all_state();
-    *lock(&LAST_ACTING_ID) = None;
-}
-
-fn close_modal_and_panel() {
-    let mut guard = lock(&RECIPE_MODAL);
-    if let Some(modal) = guard.as_mut() {
-        modal.history.clear();
-    }
-    LEFT_PANEL_OPEN.store(false, Ordering::Relaxed);
-}
-
 pub fn is_cursor_over_ui(game: &crate::game::Game<'_>, batch: &HudBatch, x: f32, y: f32) -> bool {
-    if !ENABLED.load(Ordering::Relaxed)
-        || !matches!(
-            game.screen,
-            crate::game::Screen::Inventory | crate::game::Screen::Creative
-        )
-    {
+    if !ENABLED.load(Ordering::Relaxed) {
         return false;
     }
     let over_left = LEFT_PANEL_OPEN.load(Ordering::Relaxed)
         && inside((x, y), left_panel_rect(game, batch));
-    let over_modal = lock(&RECIPE_MODAL)
-        .as_ref()
-        .is_some_and(|m| !m.history.is_empty())
+    let over_modal = RECIPE_MODAL
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|m| !m.history.is_empty()))
+        .unwrap_or(false)
         && inside((x, y), center_modal_rect(batch));
     over_left || over_modal
 }
-
 pub fn on_screen_mouse_pre(game: &crate::game::Game<'_>, button: i32, canceled: &mut bool) {
     if !ENABLED.load(Ordering::Relaxed) {
         return;
@@ -116,14 +63,10 @@ pub fn on_screen_mouse_pre(game: &crate::game::Game<'_>, button: i32, canceled: 
     if is_cursor_over_ui(game, &batch, game.cursor.0, game.cursor.1) {
         *canceled = true;
         // GLFW_MOUSE_BUTTON_LEFT = 0, GLFW_MOUSE_BUTTON_RIGHT = 1
-        match button {
-            0 => PENDING_CLICK.store(1, Ordering::Relaxed),
-            1 => PENDING_CLICK.store(2, Ordering::Relaxed),
-            _ => {}
-        }
+        let code = if button == 1 { 2 } else { 1 };
+        PENDING_CLICK.store(code, Ordering::Relaxed);
     }
 }
-
 pub fn on_screen_mouse_release_pre(game: &crate::game::Game<'_>, canceled: &mut bool) {
     if !ENABLED.load(Ordering::Relaxed) {
         return;
@@ -136,7 +79,6 @@ pub fn on_screen_mouse_release_pre(game: &crate::game::Game<'_>, canceled: &mut 
         *canceled = true;
     }
 }
-
 pub fn on_tooltip_render_pre(
     game: &crate::game::Game<'_>,
     batch: &HudBatch,
@@ -144,7 +86,7 @@ pub fn on_tooltip_render_pre(
     y: f32,
     cancel: &mut bool,
 ) {
-    if OWN_TOOLTIP.load(Ordering::SeqCst) {
+    if OWN_TOOLTIP.load(Ordering::Relaxed) {
         return;
     }
     if is_cursor_over_ui(game, batch, x, y) {
@@ -152,21 +94,20 @@ pub fn on_tooltip_render_pre(
     }
 }
 
+
+static RECIPE_MODAL: Mutex<Option<RecipeModalState>> = Mutex::new(None);
+
 fn refresh_panel(game: &mut crate::game::Game<'_>) {
     let Some(tables) = game.made_recipes() else {
-        lock(&SHOWN_ITEMS).clear();
         return;
     };
 
-    let query = lock(&CURRENT_QUERY).trim().to_lowercase();
+    let query = CURRENT_QUERY.lock().unwrap().to_lowercase();
     let mut stacks = Vec::new();
     let mut shown_ids = Vec::new();
 
     for item in &tables.items {
-        if matches!(
-            item.id.as_str(),
-            "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-        ) {
+        if item.id == "minecraft:air" {
             continue;
         }
         let matches = query.is_empty()
@@ -183,37 +124,83 @@ fn refresh_panel(game: &mut crate::game::Game<'_>) {
         }
     }
 
-    *lock(&SHOWN_ITEMS) = shown_ids;
+    *SHOWN_ITEMS.lock().unwrap() = shown_ids;
     game.native_panel_items("recipes", stacks);
 }
 
-pub fn on_tick(game: &mut crate::game::Game<'_>) {
-    // `native_tick` fires in every Game, including the windowless server Game in
-    // single player. Its tick must not consume PENDING_CLICK set by the client's
-    // mouse handler, otherwise the queued click is lost and the next click works.
-    if game.renderer.is_none() {
-        return;
-    }
+use std::sync::atomic::AtomicU32;
+static PLAYING_TICKS: AtomicU32 = AtomicU32::new(0);
+use std::sync::atomic::AtomicU8;
+// 0 = нет клика, 1 = ЛКМ, 2 = ПКМ
+static PENDING_CLICK: AtomicU8 = AtomicU8::new(0);
 
-    let player_present = game.player.is_some();
-    let acting = if player_present {
-        Some(game.native_acting_id())
-    } else {
-        None
+
+fn make_give_stack(item: &str, count: u32) -> ItemStack {
+    ItemStack {
+        item: item.into(),
+        count,
+        damage: 0,
+        extra: None,
+    }
+}
+
+fn drain_pending_gives(game: &mut crate::game::Game<'_>) {
+    let pending: Vec<PendingGive> = {
+        let Ok(mut queue) = PENDING_GIVE.lock() else {
+            return;
+        };
+        if queue.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *queue)
     };
-    let identity_changed = {
-        let mut last = lock(&LAST_ACTING_ID);
-        if *last != acting {
-            *last = acting;
-            true
+
+    let acting = game.native_acting_id();
+    // An integrated server runs the world as a guest (the owner) and has no
+    // host player of its own, so `self.player` is None here. `native_give_stack`
+    // can still deliver to a guest by UUID; when only one guest is online
+    // (singleplayer), it is also a safe fallback if the window's UUID differs
+    // from the guest record's.
+    let sole_guest = {
+        let players = game.native_server_players();
+        if players.len() == 1 {
+            Some(players[0].uuid)
         } else {
-            false
+            None
         }
     };
-    if identity_changed {
-        reset_all_state();
+
+    for request in pending {
+        let count = request.count.max(1);
+        let mut candidates: Vec<u128> = Vec::with_capacity(3);
+        candidates.push(request.uuid);
+        if acting != request.uuid {
+            candidates.push(acting);
+        }
+        if let Some(uuid) = sole_guest
+            && !candidates.contains(&uuid)
+        {
+            candidates.push(uuid);
+        }
+
+        for uuid in candidates {
+            let stack = make_give_stack(&request.item, count);
+            match game.native_give_stack(uuid, stack) {
+                None => break,
+                // Part of the stack was delivered (inventory is nearly full):
+                // do not hand the remainder to another player.
+                Some(rest) if rest.count < count => break,
+                Some(_) => continue,
+            }
+        }
     }
-    if !player_present {
+}
+
+pub fn on_tick(game: &mut crate::game::Game<'_>) {
+    // Server-side Game: only deliver panel give requests. UI state, clicks and
+    // the panel itself belong to the window's Game.
+    if !game.native_window() {
+        drain_pending_gives(game);
         return;
     }
 
@@ -226,20 +213,18 @@ pub fn on_tick(game: &mut crate::game::Game<'_>) {
         return;
     }
 
-    match game.screen {
-        crate::game::Screen::Inventory | crate::game::Screen::Creative => {
-            PLAYING_TICKS.store(0, Ordering::Relaxed);
-        }
-        crate::game::Screen::Playing => {
-            // Закрываем окно только если игрок действительно в игре больше 3 тиков (а не в момент клика)
-            if PLAYING_TICKS.fetch_add(1, Ordering::Relaxed) > 3 {
-                close_modal_and_panel();
+    if game.screen == crate::game::Screen::Playing {
+        // Закрываем окно только если игрок действительно в игре больше 3 тиков (а не в момент клика)
+        if PLAYING_TICKS.fetch_add(1, Ordering::Relaxed) > 3 {
+            if let Ok(mut guard) = RECIPE_MODAL.lock()
+                && let Some(modal) = guard.as_mut()
+            {
+                modal.history.clear();
             }
+            LEFT_PANEL_OPEN.store(false, Ordering::Relaxed);
         }
-        _ => {
-            PLAYING_TICKS.store(0, Ordering::Relaxed);
-            close_modal_and_panel();
-        }
+    } else {
+        PLAYING_TICKS.store(0, Ordering::Relaxed);
     }
 
     if !INITIALIZED.load(Ordering::Relaxed) && game.made_recipes().is_some() {
@@ -247,6 +232,9 @@ pub fn on_tick(game: &mut crate::game::Game<'_>) {
         refresh_panel(game);
     }
 }
+
+
+
 
 pub fn on_panel_event(
     game: &mut crate::game::Game<'_>,
@@ -259,11 +247,15 @@ pub fn on_panel_event(
 
     match event {
         crate::mod_api::NativePanelEvent::Search(query) => {
-            *lock(&CURRENT_QUERY) = query.clone();
+            *CURRENT_QUERY.lock().unwrap() = query.clone();
             refresh_panel(game);
         }
         crate::mod_api::NativePanelEvent::Clicked { index, right } => {
-            let item_id = lock(&SHOWN_ITEMS).get(*index as usize).cloned();
+            let item_id = SHOWN_ITEMS
+                .lock()
+                .unwrap()
+                .get(*index as usize)
+                .cloned();
 
             if let Some(id) = item_id {
                 if *right {
@@ -271,12 +263,14 @@ pub fn on_panel_event(
                 } else if FREE_MODE.load(Ordering::Relaxed) {
                     let max_stack = game.items().get(&id).map_or(64, |i| i.max_stack);
                     let count = if game.has_shift_down() { max_stack } else { 1 };
-                    let _ = game.give(ItemStack {
-                        item: id.into(),
-                        count,
-                        damage: 0,
-                        extra: None,
-                    });
+                    // The window's own profile UUID is what the integrated /
+                    // dedicated server records for this guest; the level's
+                    // fallback UUID can differ from it in single player.
+                    let remote_uuid = game.remote.as_ref().map(|r| r.profile());
+                    let uuid = remote_uuid.unwrap_or_else(|| game.native_acting_id());
+                    if let Ok(mut queue) = PENDING_GIVE.lock() {
+                        queue.push(PendingGive { uuid, item: id, count });
+                    }
                     game.audio
                         .play("minecraft:entity.item.pickup", None, 0.2, 1.8);
                 }
@@ -297,7 +291,7 @@ fn open_recipe_for_item(game: &mut crate::game::Game<'_>, target_id: &str, push_
     let target_idx = target_idx as u32;
     let title = tables.items[target_idx as usize].name.clone();
 
-    let mut found: Vec<Arc<CenterRecipe>> = Vec::new();
+    let mut found = Vec::new();
     for recipe in &tables.recipes {
         if !recipe.results.iter().any(|r| r.item == target_idx) {
             continue;
@@ -316,46 +310,20 @@ fn open_recipe_for_item(game: &mut crate::game::Game<'_>, target_id: &str, push_
             _ => ("minecraft:crafting_table", "Крафт"),
         };
 
-        // Валидируем сетку рецепта: показываем максимум 3x3, а shapeless
-        // (width/height == 0) раскладываем компактной сеткой по числу слотов.
-        let src_w = recipe.width as usize;
-        let src_h = recipe.height as usize;
-        let has_grid = src_w >= 1 && src_h >= 1;
-        let (width, height) = if has_grid {
-            (src_w.min(3), src_h.min(3))
-        } else {
-            let n = recipe.slots.len().max(1);
-            let w = match n {
-                1 => 1,
-                2 | 3 | 4 => 2,
-                _ => 3,
-            };
-            let h = n.div_ceil(w).clamp(1, 3);
-            (w, h)
-        };
-
-        let mut slots: Vec<Vec<(String, u32)>> = vec![Vec::new(); width * height];
-        for row in 0..height {
-            for col in 0..width {
-                let src_idx = if has_grid {
-                    row.saturating_mul(src_w).saturating_add(col)
-                } else {
-                    row * width + col
-                };
-                let Some(opts) = recipe.slots.get(src_idx) else {
-                    continue;
-                };
-                slots[row * width + col] = opts
-                    .iter()
+        let slots: Vec<Vec<(String, u32)>> = recipe
+            .slots
+            .iter()
+            .map(|opts| {
+                opts.iter()
                     .filter_map(|st| {
                         tables
                             .items
                             .get(st.item as usize)
                             .map(|it| (it.id.clone(), st.count))
                     })
-                    .collect();
-            }
-        }
+                    .collect()
+            })
+            .collect();
 
         let results: Vec<(String, u32)> = recipe
             .results
@@ -368,33 +336,26 @@ fn open_recipe_for_item(game: &mut crate::game::Game<'_>, target_id: &str, push_
             })
             .collect();
 
-        found.push(Arc::new(CenterRecipe {
+        found.push(CenterRecipe {
             station_item,
             station_name,
-            width,
-            height,
+            width: (recipe.width as usize).max(1),
+            height: (recipe.height as usize).max(1),
             slots,
             results,
-        }));
+        });
     }
 
     if found.is_empty() {
         return;
     }
 
-    let mut guard = lock(&RECIPE_MODAL);
+    let mut guard = RECIPE_MODAL.lock().unwrap();
     let modal = guard.get_or_insert_with(RecipeModalState::default);
     if !push_history {
         modal.history.clear();
-    } else if modal.history.len() >= MAX_HISTORY {
-        let excess = modal.history.len() + 1 - MAX_HISTORY;
-        modal.history.drain(0..excess);
     }
-    modal.history.push(HistoryEntry {
-        title: Arc::from(title),
-        recipes: found,
-        page: 0,
-    });
+    modal.history.push((title, found, 0));
 }
 
 fn settings_gear_rect(game: &crate::game::Game<'_>, batch: &HudBatch) -> Option<[f32; 4]> {
@@ -414,10 +375,13 @@ fn settings_gear_rect(game: &crate::game::Game<'_>, batch: &HudBatch) -> Option<
             )
         });
     let right = width - 6.0;
-    let columns = (((right - left) / 18.0).floor().max(1.0) as usize).min(9);
+    let columns = (((right - left) / 18.0).floor().max(0.0) as usize).min(9);
+    if columns < 2 {
+        return None;
+    }
     let grid_width = columns as f32 * 18.0;
-    let x = (right - grid_width).max(4.0);
-    let search_w = (grid_width - 20.0).max(0.0);
+    let x = right - grid_width;
+    let search_w = grid_width - 20.0;
     Some([x + search_w, height - 26.0, 20.0, 20.0])
 }
 
@@ -458,6 +422,8 @@ pub fn on_mouse_press(game: &mut crate::game::Game<'_>, right: bool) -> bool {
     let batch = HudBatch::new([r.config.width, r.config.height]);
     let cursor = game.cursor;
 
+
+
     if !right
         && let Some(gear) = settings_gear_rect(game, &batch)
         && inside(cursor, gear)
@@ -487,76 +453,56 @@ pub fn on_mouse_press(game: &mut crate::game::Game<'_>, right: bool) -> bool {
 
     let mut clicked_ingredient: Option<String> = None;
     let mut handled_modal = false;
-    let mut close_modal = false;
 
+    if let Ok(mut guard) = RECIPE_MODAL.lock()
+        && let Some(modal) = guard.as_mut()
+        && let Some((_, recipes, page)) = modal.history.last_mut()
     {
-        let mut guard = lock(&RECIPE_MODAL);
-        if let Some(modal) = guard.as_mut()
-            && let Some(entry) = modal.history.last_mut()
-        {
-            let m = center_modal_rect(&batch);
-            let [mx, my, mw, mh] = m;
-            if inside(cursor, m) {
-                handled_modal = true;
-                if !right && inside(cursor, [mx + mw - 22.0, my + 8.0, 14.0, 16.0]) {
-                    close_modal = true;
-                } else {
-                    if !right && entry.recipes.len() > 1 {
-                        if entry.page > 0
-                            && inside(cursor, [mx + 8.0, my + mh - 22.0, 20.0, 16.0])
-                        {
-                            entry.page -= 1;
-                            game.audio
-                                .play("minecraft:ui.button.click", None, 0.25, 1.0);
-                            return true;
-                        }
-                        if entry.page + 1 < entry.recipes.len()
-                            && inside(cursor, [mx + mw - 28.0, my + mh - 22.0, 20.0, 16.0])
-                        {
-                            entry.page += 1;
-                            game.audio
-                                .play("minecraft:ui.button.click", None, 0.25, 1.0);
-                            return true;
-                        }
-                    }
+        let m = center_modal_rect(&batch);
+        let [mx, my, mw, mh] = m;
+        if inside(cursor, m) {
+            handled_modal = true;
+            if !right && inside(cursor, [mx + mw - 22.0, my + 8.0, 14.0, 16.0]) {
+                modal.history.clear();
+                game.audio
+                    .play("minecraft:ui.button.click", None, 0.25, 1.0);
+                return true;
+            }
+            if !right && recipes.len() > 1 {
+                if *page > 0 && inside(cursor, [mx + 8.0, my + mh - 22.0, 20.0, 16.0]) {
+                    *page -= 1;
+                    game.audio
+                        .play("minecraft:ui.button.click", None, 0.25, 1.0);
+                    return true;
+                }
+                if *page + 1 < recipes.len()
+                    && inside(cursor, [mx + mw - 28.0, my + mh - 22.0, 20.0, 16.0])
+                {
+                    *page += 1;
+                    game.audio
+                        .play("minecraft:ui.button.click", None, 0.25, 1.0);
+                    return true;
+                }
+            }
 
-                    if let Some(rec) = entry.recipes.get(entry.page)
-                        && rec.width > 0
-                        && rec.height > 0
-                    {
-                        let grid_x = mx + 34.0;
-                        let grid_y = my + 50.0;
-                        let cells = rec.width.saturating_mul(rec.height);
-                        for (idx, opts) in rec.slots.iter().take(cells).enumerate() {
-                            let Some((first_id, _)) = opts.first() else {
-                                continue;
-                            };
-                            let col = idx % rec.width;
-                            let row = idx / rec.width;
-                            if col >= rec.width || row >= rec.height || col >= 3 || row >= 3 {
-                                continue;
-                            }
-                            let sx = grid_x + col as f32 * 18.0;
-                            let sy = grid_y + row as f32 * 18.0;
-                            if inside(cursor, [sx, sy, 18.0, 18.0]) {
-                                clicked_ingredient = Some(first_id.clone());
-                                break;
-                            }
-                        }
+            if let Some(rec) = recipes.get(*page) {
+                let grid_x = mx + 34.0;
+                let grid_y = my + 50.0;
+                for (idx, opts) in rec.slots.iter().enumerate() {
+                    let Some((first_id, _)) = opts.first() else {
+                        continue;
+                    };
+                    let col = idx % rec.width;
+                    let row = idx / rec.width;
+                    let sx = grid_x + col as f32 * 18.0;
+                    let sy = grid_y + row as f32 * 18.0;
+                    if inside(cursor, [sx, sy, 18.0, 18.0]) {
+                        clicked_ingredient = Some(first_id.clone());
+                        break;
                     }
                 }
             }
         }
-    }
-
-    if close_modal {
-        let mut guard = lock(&RECIPE_MODAL);
-        if let Some(modal) = guard.as_mut() {
-            modal.history.clear();
-        }
-        game.audio
-            .play("minecraft:ui.button.click", None, 0.25, 1.0);
-        return true;
     }
 
     if let Some(ing_id) = clicked_ingredient {
@@ -570,16 +516,12 @@ pub fn on_mouse_press(game: &mut crate::game::Game<'_>, right: bool) -> bool {
 }
 
 pub fn on_draw_overlay(game: &mut crate::game::Game<'_>, batch: &mut HudBatch) {
-    if !ENABLED.load(Ordering::Relaxed)
-        || !matches!(
-            game.screen,
-            crate::game::Screen::Inventory | crate::game::Screen::Creative
-        )
-    {
+    if !ENABLED.load(Ordering::Relaxed) {
         return;
     }
 
     let cursor = game.cursor;
+
 
     if LEFT_PANEL_OPEN.load(Ordering::Relaxed) {
         let [lx, ly, lw, lh] = left_panel_rect(game, batch);
@@ -592,6 +534,7 @@ pub fn on_draw_overlay(game: &mut crate::game::Game<'_>, batch: &mut HudBatch) {
         batch.fill(atlas, lx + lw - 2.0, ly, 2.0, lh, rgba(85, 85, 85, 255));
         // Тёмно-серый ванильный текст заголовка (#404040) без тени
         batch.text(atlas, "Настройки панели", lx + 8.0, ly + 8.0, rgba(64, 64, 64, 255), false);
+
 
         let is_free = FREE_MODE.load(Ordering::Relaxed);
         let [bx, by, bw, bh] = [lx + 8.0, ly + 24.0, lw - 16.0, 20.0];
@@ -608,17 +551,15 @@ pub fn on_draw_overlay(game: &mut crate::game::Game<'_>, batch: &mut HudBatch) {
         batch.text(atlas, "Shift+ЛКМ: стак", lx + 8.0, ly + 64.0, rgba(180, 180, 180, 255), true);
     }
 
-    let modal_snapshot = {
-        let guard = lock(&RECIPE_MODAL);
-        guard.as_ref().and_then(|m| {
-            let entry = m.history.last()?;
-            let rec = entry.recipes.get(entry.page).cloned();
-            Some((entry.title.clone(), rec, entry.page, entry.recipes.len()))
-        })
-    };
+    let modal_snapshot = RECIPE_MODAL.lock().ok().and_then(|g| {
+        g.as_ref()
+            .and_then(|m| m.history.last().cloned().map(|last| (last, m.history.len())))
+    });
 
-    if let Some((title, Some(rec), page, recipes_len)) = modal_snapshot {
-        let [mx, my, mw, mh] = center_modal_rect(batch);
+    if let Some(((title, recipes, page), depth)) = modal_snapshot
+        && let Some(rec) = recipes.get(page)
+    {
+                let [mx, my, mw, mh] = center_modal_rect(batch);
         let atlas = &game.gui.atlas;
 
         // 1. Внешняя чёрная рамка (1px) как у ванильного окна инвентаря
@@ -646,8 +587,8 @@ pub fn on_draw_overlay(game: &mut crate::game::Game<'_>, batch: &mut HudBatch) {
 
         // 4. Заголовок предмета слева (тёмно-серый ванильный цвет #404040 без тени)
         let max_title_w = mw - 38.0;
-        let shown_title: String = if atlas.font.fit(&title, max_title_w) >= title.chars().count() {
-            title.to_string()
+        let shown_title = if atlas.font.fit(&title, max_title_w) >= title.chars().count() {
+            title.clone()
         } else {
             let fit = atlas.font.fit(&title, max_title_w - atlas.font.width("..."));
             let kept: String = title.chars().take(fit).collect();
@@ -667,11 +608,11 @@ pub fn on_draw_overlay(game: &mut crate::game::Game<'_>, batch: &mut HudBatch) {
         let station_stack = ItemStack { item: rec.station_item.into(), count: 1, damage: 0, extra: None };
         game.draw_item(batch, &station_stack, mx + 8.0, my + 28.0);
 
+
         // Всегда рисуем ровную сетку 3x3 (для верстака) и фиксируем стрелку по центру
         let grid_x = mx + 34.0;
         let grid_y = my + 50.0;
         let mut hovered_tooltip: Option<ItemStack> = None;
-        let cells = rec.width.saturating_mul(rec.height);
 
         for row in 0..3 {
             for col in 0..3 {
@@ -682,8 +623,7 @@ pub fn on_draw_overlay(game: &mut crate::game::Game<'_>, batch: &mut HudBatch) {
                 // Если слот попадает в реальную ширину/высоту рецепта — рисуем ингредиент
                 if col < rec.width && row < rec.height {
                     let idx = row * rec.width + col;
-                    if idx < cells
-                        && let Some(opts) = rec.slots.get(idx)
+                    if let Some(opts) = rec.slots.get(idx)
                         && let Some((ing_id, count)) = opts.first()
                     {
                         let st = ItemStack { item: ing_id.as_str().into(), count: *count, damage: 0, extra: None };
@@ -706,6 +646,7 @@ pub fn on_draw_overlay(game: &mut crate::game::Game<'_>, batch: &mut HudBatch) {
         batch.fill(&game.gui.atlas, arrow_x + 17.0, arrow_y + 4.0, 3.0, 7.0, rgba(85, 85, 85, 255));
         batch.fill(&game.gui.atlas, arrow_x + 20.0, arrow_y + 6.0, 2.0, 3.0, rgba(85, 85, 85, 255));
 
+
         let res_x = arrow_x + 28.0;
         let res_y = grid_y + 18.0;
         batch.sprite(&game.gui.atlas, "gui/sprites/container/slot", res_x, res_y);
@@ -718,9 +659,9 @@ pub fn on_draw_overlay(game: &mut crate::game::Game<'_>, batch: &mut HudBatch) {
             }
         }
 
-        if recipes_len > 1 {
+               if recipes.len() > 1 {
             let atlas = &game.gui.atlas;
-            let page_label = format!("Рецепт {}/{}", page + 1, recipes_len);
+            let page_label = format!("Рецепт {}/{}", page + 1, recipes.len());
             batch.text(atlas, &page_label, mx + 62.0, my + mh - 18.0, rgba(64, 64, 64, 255), false);
             if page > 0 {
                 let prev_rect = [mx + 8.0, my + mh - 22.0, 20.0, 16.0];
@@ -732,7 +673,7 @@ pub fn on_draw_overlay(game: &mut crate::game::Game<'_>, batch: &mut HudBatch) {
                 horizon_client::ui::nine_slice(batch, atlas, prev_sprite, prev_rect[0], prev_rect[1], prev_rect[2], prev_rect[3], u32::MAX);
                 batch.text(atlas, "<", mx + 15.0, my + mh - 18.0, u32::MAX, true);
             }
-            if page + 1 < recipes_len {
+            if page + 1 < recipes.len() {
                 let next_rect = [mx + mw - 28.0, my + mh - 22.0, 20.0, 16.0];
                 let next_sprite = if inside(cursor, next_rect) {
                     "gui/sprites/widget/button_highlighted"
@@ -744,9 +685,13 @@ pub fn on_draw_overlay(game: &mut crate::game::Game<'_>, batch: &mut HudBatch) {
             }
         }
 
+
         if let Some(tip_stack) = hovered_tooltip {
-            let _guard = OwnTooltipGuard::new();
+            OWN_TOOLTIP.store(true, Ordering::Relaxed);
             game.draw_stack_tooltip(batch, &tip_stack, cursor.0, cursor.1);
+            OWN_TOOLTIP.store(false, Ordering::Relaxed);
         }
+
     }
 }
+
