@@ -28,6 +28,13 @@ const DRINK_THIRST: i32 = 1;
 const DRINK_SATURATION: f32 = 0.0;
 const DRINK_COOLDOWN: Duration = Duration::from_millis(1000);
 
+// Кожаная фляга: 6 глотков, шкала прочности показывает остаток.
+// Когда заряд кончается, фляга наполняется заново правым кликом по воде.
+const FLASK_ITEM: &str = "recipes:leather_flask";
+const FLASK_MAX_USES: u32 = 6;
+const FLASK_DRINK_THIRST: i32 = 6;
+const FLASK_DRINK_SATURATION: f32 = 1.0;
+
 // Анимация капель при уменьшении шкалы: волна слева направо.
 const DROP_ANIM_STEP_MS: u64 = 25;
 const DROP_ANIM_STAGGER_MS: u64 = 30;
@@ -331,6 +338,58 @@ fn dry_food_saturation_cost(item: &str) -> Option<f32> {
     }
 }
 
+/// Кожаная фляга ли это.
+fn is_leather_flask(stack: &ItemStack) -> bool {
+    &*stack.item == FLASK_ITEM
+}
+
+/// Сколько глотков осталось в фляге (0..=FLASK_MAX_USES).
+fn flask_remaining_uses(stack: &ItemStack) -> u32 {
+    FLASK_MAX_USES.saturating_sub(stack.damage.min(FLASK_MAX_USES))
+}
+
+/// Полна ли фляга хотя бы на один глоток.
+fn flask_is_filled(stack: &ItemStack) -> bool {
+    flask_remaining_uses(stack) > 0
+}
+
+/// Устанавливает остаток глотков и синхронизирует полоску прочности.
+fn set_flask_remaining(stack: &mut ItemStack, remaining: u32) {
+    let remaining = remaining.min(FLASK_MAX_USES);
+    stack.damage = FLASK_MAX_USES - remaining;
+}
+
+/// Блок в позиции содержит воду (или воду внутри, как у водорослей).
+fn block_is_water(game: &crate::game::Game<'_>, pos: [i32; 3]) -> bool {
+    let state = game.world.block(pos[0], pos[1], pos[2]);
+    let facts = game.res.facts().get(state);
+    facts.fluid == horizon_client::blocks::Fluid::Water || facts.waterlogged
+}
+
+/// Наполняет пустую флягу в руке. Возвращает true, если фляга была наполнена.
+fn fill_held_flask(game: &mut crate::game::Game<'_>) -> bool {
+    let Some(held) = game.held_mut().as_mut() else {
+        return false;
+    };
+    if !is_leather_flask(held) || flask_remaining_uses(held) >= FLASK_MAX_USES {
+        return false;
+    }
+    set_flask_remaining(held, FLASK_MAX_USES);
+    true
+}
+
+/// Списывает один глоток из фляги в руке после успешного питья.
+fn consume_held_flask_use(game: &mut crate::game::Game<'_>) {
+    if let Some(held) = game.held_mut().as_mut()
+        && is_leather_flask(held)
+    {
+        let remaining = flask_remaining_uses(held);
+        if remaining > 0 {
+            set_flask_remaining(held, remaining - 1);
+        }
+    }
+}
+
 /// Окончание использования предмета (серверный хук): вся еда и питьё
 /// пополняют жажду и/или запас насыщения, а жареная/сухая еда его списывает.
 pub fn on_use_item_finish(game: &mut crate::game::Game<'_>, stack: &ItemStack) {
@@ -353,9 +412,13 @@ pub fn on_use_item_finish(game: &mut crate::game::Game<'_>, stack: &ItemStack) {
     state.restore(amount, saturation_bonus);
 }
 
-/// Общий глоток воды: проверяет кулдаун и пополняет жажду. Возвращает true,
+/// Глоток с проверкой кулдауна и пополнением жажды. Возвращает true,
 /// если глоток удался (тогда вызывающий запускает замах рукой).
-fn try_drink(game: &mut crate::game::Game<'_>) -> bool {
+fn try_drink_with(
+    game: &mut crate::game::Game<'_>,
+    amount: i32,
+    saturation_bonus: f32,
+) -> bool {
     let acting = game.native_acting_id();
     let now = Instant::now();
     let key = state_key(game, acting);
@@ -367,7 +430,7 @@ fn try_drink(game: &mut crate::game::Game<'_>) -> bool {
     {
         return false;
     }
-    if !state.restore(DRINK_THIRST, DRINK_SATURATION) {
+    if !state.restore(amount, saturation_bonus) {
         return false;
     }
     state.last_drink_at = Some(now);
@@ -375,8 +438,20 @@ fn try_drink(game: &mut crate::game::Game<'_>) -> bool {
     true
 }
 
+/// Общий глоток воды: проверяет кулдаун и пополняет жажду. Возвращает true,
+/// если глоток удался (тогда вызывающий запускает замах рукой).
+fn try_drink(game: &mut crate::game::Game<'_>) -> bool {
+    try_drink_with(game, DRINK_THIRST, DRINK_SATURATION)
+}
+
+/// Глоток из полной кожаной фляги.
+fn try_flask_drink(game: &mut crate::game::Game<'_>) -> bool {
+    try_drink_with(game, FLASK_DRINK_THIRST, FLASK_DRINK_SATURATION)
+}
+
 /// Правый клик по блоку с водой пустой рукой: игрок пьёт и восстанавливает
 /// жажду (запасной путь, когда клик дошёл до серверного хука блока).
+/// Пустая кожаная фляга в руке наполняется водой.
 pub fn on_right_click_block(
     game: &mut crate::game::Game<'_>,
     pos: [i32; 3],
@@ -388,22 +463,79 @@ pub fn on_right_click_block(
     if game.player.as_ref().is_some_and(|p| p.health.health() <= 0.0) {
         return;
     }
-    if game.held().is_some() {
+    if !block_is_water(game, pos) {
         return;
     }
 
-    let is_water = {
-        let state = game.world.block(pos[0], pos[1], pos[2]);
-        let facts = game.res.facts().get(state);
-        facts.fluid == horizon_client::blocks::Fluid::Water || facts.waterlogged
-    };
-    if !is_water {
+    if game.held().is_some() {
+        let is_flask = game.held().is_some_and(is_leather_flask);
+        if is_flask && fill_held_flask(game) {
+            game.swing_arm();
+            *canceled = true;
+        }
         return;
     }
 
     if try_drink(game) {
         game.swing_arm();
         *canceled = true;
+    }
+}
+
+/// Использование кожаной фляги по блоку: пустая фляга наполняется из воды,
+/// полная выпивается и снова становится пустой.
+pub fn on_use_item_on(
+    game: &mut crate::game::Game<'_>,
+    stack: &ItemStack,
+    pos: [i32; 3],
+    claimed: &mut bool,
+) {
+    if *claimed
+        || game.mode != GameMode::Survival
+        || game.player.is_none()
+        || game.player.as_ref().is_some_and(|p| p.health.health() <= 0.0)
+        || !is_leather_flask(stack)
+    {
+        return;
+    }
+
+    if block_is_water(game, pos) && fill_held_flask(game) {
+        *claimed = true;
+        return;
+    }
+
+    if flask_is_filled(stack) {
+        if try_flask_drink(game) {
+            consume_held_flask_use(game);
+        }
+        *claimed = true;
+    }
+}
+
+/// Использование кожаной фляги в воздухе (или когда блок не перехватил
+/// клик): полная фляга выпивается, пустая наполняется, если игрок смотрит
+/// на воду.
+pub fn on_use_item(
+    game: &mut crate::game::Game<'_>,
+    stack: &ItemStack,
+    claimed: &mut bool,
+) {
+    if *claimed
+        || game.mode != GameMode::Survival
+        || game.player.is_none()
+        || game.player.as_ref().is_some_and(|p| p.health.health() <= 0.0)
+        || !is_leather_flask(stack)
+    {
+        return;
+    }
+
+    if aimed_water(game) && fill_held_flask(game) {
+        *claimed = true;
+    } else if flask_is_filled(stack) {
+        if try_flask_drink(game) {
+            consume_held_flask_use(game);
+        }
+        *claimed = true;
     }
 }
 

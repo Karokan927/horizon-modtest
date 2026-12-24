@@ -74,6 +74,21 @@ file = "crates/horizon-client/src/game.rs"
 name = "thirst_logic"
 source = "thirst.rs"
 
+[[module]]
+id = "items_mod"
+file = "crates/horizon-client/src/game.rs"
+name = "items_logic"
+source = "items.rs"
+
+[[injection]]
+id = "items_registration"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::Game<'_>::native_items"
+helper = "hook_items.rs"
+bindings = [
+  { name = "items", ty = "&mut Vec<horizon_mods::content::Item>", value = "items" },
+]
+
 [[injection]]
 id = "tree_chop"
 kind = "HEAD"
@@ -234,6 +249,29 @@ bindings = [
   { name = "canceled", ty = "&mut bool", value = "canceled" },
 ]
 
+[[injection]]
+id = "thirst_flask_use_on"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::Game<'_>::native_use_item_on"
+helper = "hook_thirst_flask_use_on.rs"
+bindings = [
+  { name = "game", ty = "&mut crate::game::Game<'_>", value = "&mut *self" },
+  { name = "stack", ty = "&horizon_client::items::ItemStack", value = "stack" },
+  { name = "pos", ty = "[i32; 3]", value = "pos" },
+  { name = "claimed", ty = "&mut bool", value = "claimed" },
+]
+
+[[injection]]
+id = "thirst_flask_use"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::Game<'_>::native_use_item"
+helper = "hook_thirst_flask_use.rs"
+bindings = [
+  { name = "game", ty = "&mut crate::game::Game<'_>", value = "&mut *self" },
+  { name = "stack", ty = "&horizon_client::items::ItemStack", value = "stack" },
+  { name = "claimed", ty = "&mut bool", value = "claimed" },
+]
+
 "@
 [System.IO.File]::WriteAllText((Join-Path $mixinDir "horizon-mixin.toml"), $mixinToml)
 
@@ -241,6 +279,17 @@ bindings = [
 Copy-Item -Path (Join-Path (Get-Location) "src\mechanics\tree_chopper.rs") -Destination (Join-Path $mixinDir "tree_chop.rs") -Force
 Copy-Item -Path (Join-Path (Get-Location) "src\mechanics\recipe_panel.rs") -Destination (Join-Path $mixinDir "recipe_panel.rs") -Force
 Copy-Item -Path (Join-Path (Get-Location) "src\mechanics\thirst.rs") -Destination (Join-Path $mixinDir "thirst.rs") -Force
+Copy-Item -Path (Join-Path (Get-Location) "src\mechanics\items.rs") -Destination (Join-Path $mixinDir "items.rs") -Force
+
+# 4b. Копируем ресурсы и датапак мода (текстуры, модели, рецепты)
+$assetsSrc = Join-Path (Get-Location) "assets"
+$dataSrc = Join-Path (Get-Location) "data"
+if (Test-Path $assetsSrc) {
+    Copy-Item -Path $assetsSrc -Destination (Join-Path $tmp "assets") -Recurse -Force
+}
+if (Test-Path $dataSrc) {
+    Copy-Item -Path $dataSrc -Destination (Join-Path $tmp "data") -Recurse -Force
+}
 
 # 5. Генерируем тонкие helper-функции для хуков
 $hookTreeChop = @'
@@ -249,6 +298,13 @@ fn call_tree_chop(game: &mut crate::game::Game<'_>, pos: [i32; 3]) {
 }
 '@
 [System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_tree_chop.rs"), $hookTreeChop)
+
+$hookItems = @'
+fn call_items(items: &mut Vec<horizon_mods::content::Item>) {
+    crate::game::items_logic::register_items(items);
+}
+'@
+[System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_items.rs"), $hookItems)
 
 $hookWorldReset = @'
 fn call_world_reset(phase: crate::mod_api::WorldPhase) {
@@ -392,6 +448,29 @@ fn call_thirst_water_use(
 '@
 [System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_thirst_water_use.rs"), $hookThirstWaterUse)
 
+$hookThirstFlaskUseOn = @'
+fn call_thirst_flask_use_on(
+    game: &mut crate::game::Game<'_>,
+    stack: &horizon_client::items::ItemStack,
+    pos: [i32; 3],
+    claimed: &mut bool,
+) {
+    crate::game::thirst_logic::on_use_item_on(game, stack, pos, claimed);
+}
+'@
+[System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_thirst_flask_use_on.rs"), $hookThirstFlaskUseOn)
+
+$hookThirstFlaskUse = @'
+fn call_thirst_flask_use(
+    game: &mut crate::game::Game<'_>,
+    stack: &horizon_client::items::ItemStack,
+    claimed: &mut bool,
+) {
+    crate::game::thirst_logic::on_use_item(game, stack, claimed);
+}
+'@
+[System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_thirst_flask_use.rs"), $hookThirstFlaskUse)
+
 
 
 # 6. Упаковка в .hnmod
@@ -404,4 +483,39 @@ Get-ChildItem -Path $tmp -Recurse -File | ForEach-Object {
 }
 $zip.Dispose()
 
-Write-Host "Done! $ModDisplayName packaged into $ModId.hnmod!"
+# 7. Package and deploy the content mod (assets, data, lang) with the same id/namespace
+$contentModsDir = Join-Path $appData "horizon\horizon-mods"
+New-Item -ItemType Directory -Path $contentModsDir -Force | Out-Null
+$contentTmp = Join-Path (Get-Location) "target\horizon-mod"
+if (Test-Path $contentTmp) { Remove-Item $contentTmp -Recurse -Force }
+New-Item -ItemType Directory -Path $contentTmp -Force | Out-Null
+
+$contentToml = @"
+id = "$ModId"
+name = "$ModDisplayName Content"
+version = "$ModVersion"
+description = "Assets and recipes for $ModDisplayName."
+authors = ["You"]
+api = "0.2"
+side = "both"
+capabilities = ["registries"]
+"@
+[System.IO.File]::WriteAllText((Join-Path $contentTmp "horizon-mod.toml"), $contentToml)
+if (Test-Path $assetsSrc) {
+    Copy-Item -Path $assetsSrc -Destination (Join-Path $contentTmp "assets") -Recurse -Force
+}
+if (Test-Path $dataSrc) {
+    Copy-Item -Path $dataSrc -Destination (Join-Path $contentTmp "data") -Recurse -Force
+}
+
+$contentDst = Join-Path $contentModsDir "$ModId.hmod"
+if (Test-Path $contentDst) { Remove-Item $contentDst -Force }
+$contentZip = [System.IO.Compression.ZipFile]::Open($contentDst, [System.IO.Compression.ZipArchiveMode]::Create)
+$contentBaseLen = $contentTmp.Length + 1
+Get-ChildItem -Path $contentTmp -Recurse -File | ForEach-Object {
+    $entryName = $_.FullName.Substring($contentBaseLen).Replace('\', '/')
+    [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($contentZip, $_.FullName, $entryName) | Out-Null
+}
+$contentZip.Dispose()
+
+Write-Host "Done! $ModDisplayName packaged into $ModId.hnmod and content $ModId.hmod!"
