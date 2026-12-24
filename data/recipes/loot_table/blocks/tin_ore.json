@@ -1,0 +1,15 @@
+{
+  "type": "minecraft:block",
+  "pools": [
+    {
+      "entries": [
+        {
+          "type": "minecraft:item",
+          "name": "recipes:tin_ore"
+        }
+      ],
+      "rolls": 1
+    }
+  ],
+  "random_sequence": "recipes:blocks/tin_ore"
+}

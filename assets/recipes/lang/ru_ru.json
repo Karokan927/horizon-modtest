@@ -1,3 +1,9 @@
 {
-  "item.recipes.leather_flask": "Кожаная фляга"
+  "item.recipes.leather_flask": "Кожаная фляга",
+  "block.recipes.tin_ore": "Оловянная руда",
+  "item.recipes.tin_ore": "Оловянная руда",
+  "block.recipes.zinc_ore": "Цинковая руда",
+  "item.recipes.zinc_ore": "Цинковая руда",
+  "block.recipes.lead_ore": "Свинцовая руда",
+  "item.recipes.lead_ore": "Свинцовая руда"
 }

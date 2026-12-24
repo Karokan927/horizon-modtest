@@ -1,3 +1,9 @@
 {
-  "item.recipes.leather_flask": "Leather Flask"
+  "item.recipes.leather_flask": "Leather Flask",
+  "block.recipes.tin_ore": "Tin Ore",
+  "item.recipes.tin_ore": "Tin Ore",
+  "block.recipes.zinc_ore": "Zinc Ore",
+  "item.recipes.zinc_ore": "Zinc Ore",
+  "block.recipes.lead_ore": "Lead Ore",
+  "item.recipes.lead_ore": "Lead Ore"
 }

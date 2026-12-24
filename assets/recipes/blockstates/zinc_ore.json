@@ -1,0 +1,5 @@
+{
+  "variants": {
+    "": { "model": "recipes:block/zinc_ore" }
+  }
+}

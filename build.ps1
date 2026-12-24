@@ -80,6 +80,12 @@ file = "crates/horizon-client/src/game.rs"
 name = "items_logic"
 source = "items.rs"
 
+[[module]]
+id = "ores_mod"
+file = "crates/horizon-client/src/game.rs"
+name = "ores_logic"
+source = "ores.rs"
+
 [[injection]]
 id = "items_registration"
 kind = "HEAD"
@@ -87,6 +93,27 @@ target = "horizon_client::game::native_hooks::Game<'_>::native_items"
 helper = "hook_items.rs"
 bindings = [
   { name = "items", ty = "&mut Vec<horizon_mods::content::Item>", value = "items" },
+]
+
+[[injection]]
+id = "ores_blocks_registration"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::Game<'_>::native_blocks"
+helper = "hook_ores_blocks.rs"
+bindings = [
+  { name = "blocks", ty = "&mut Vec<horizon_mods::content::Block>", value = "blocks" },
+]
+
+[[injection]]
+id = "ores_chunk_load"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::Game<'_>::native_chunk_load"
+helper = "hook_ores_chunk_load.rs"
+bindings = [
+  { name = "game", ty = "&mut crate::game::Game<'_>", value = "&mut *self" },
+  { name = "dimension", ty = "&str", value = "dimension" },
+  { name = "chunk", ty = "[i32; 2]", value = "chunk" },
+  { name = "new", ty = "bool", value = "new" },
 ]
 
 [[injection]]
@@ -280,6 +307,7 @@ Copy-Item -Path (Join-Path (Get-Location) "src\mechanics\tree_chopper.rs") -Dest
 Copy-Item -Path (Join-Path (Get-Location) "src\mechanics\recipe_panel.rs") -Destination (Join-Path $mixinDir "recipe_panel.rs") -Force
 Copy-Item -Path (Join-Path (Get-Location) "src\mechanics\thirst.rs") -Destination (Join-Path $mixinDir "thirst.rs") -Force
 Copy-Item -Path (Join-Path (Get-Location) "src\mechanics\items.rs") -Destination (Join-Path $mixinDir "items.rs") -Force
+Copy-Item -Path (Join-Path (Get-Location) "src\mechanics\ores.rs") -Destination (Join-Path $mixinDir "ores.rs") -Force
 
 # 4b. Копируем ресурсы и датапак мода (текстуры, модели, рецепты)
 $assetsSrc = Join-Path (Get-Location) "assets"
@@ -305,6 +333,25 @@ fn call_items(items: &mut Vec<horizon_mods::content::Item>) {
 }
 '@
 [System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_items.rs"), $hookItems)
+
+$hookOresBlocks = @'
+fn call_ores_blocks(blocks: &mut Vec<horizon_mods::content::Block>) {
+    crate::game::ores_logic::register_blocks(blocks);
+}
+'@
+[System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_ores_blocks.rs"), $hookOresBlocks)
+
+$hookOresChunkLoad = @'
+fn call_ores_chunk_load(
+    game: &mut crate::game::Game<'_>,
+    dimension: &str,
+    chunk: [i32; 2],
+    new: bool,
+) {
+    crate::game::ores_logic::on_chunk_load(game, dimension, chunk, new);
+}
+'@
+[System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_ores_chunk_load.rs"), $hookOresChunkLoad)
 
 $hookWorldReset = @'
 fn call_world_reset(phase: crate::mod_api::WorldPhase) {
