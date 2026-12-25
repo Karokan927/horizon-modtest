@@ -174,9 +174,97 @@ fn display_state(game: &crate::game::Game<'_>, acting: u128) -> Option<ThirstSta
     players().get(&key).copied()
 }
 
-/// Очистка состояния при смене/закрытии мира.
-pub fn on_world_lifecycle(_phase: crate::mod_api::WorldPhase) {
-    players().clear();
+/// Очистка состояния при закрытии/смене мира. При успешном открытии
+/// загруженные из файла состояния игроков не трогаем.
+pub fn on_world_lifecycle(phase: crate::mod_api::WorldPhase) {
+    use crate::mod_api::WorldPhase;
+    if matches!(
+        phase,
+        WorldPhase::WorldOpenFailed
+            | WorldPhase::WorldCloseFinal
+            | WorldPhase::WorldCloseFailed
+    ) {
+        players().clear();
+    }
+}
+
+/// Имя файла состояния игрока в `players/data`: `<uuid>.thirst`.
+fn state_file(directory: &std::path::Path, player: u128) -> std::path::PathBuf {
+    directory.join(format!("{}.thirst", uuid_string(player)))
+}
+
+/// Каноническая запись UUID `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`.
+fn uuid_string(uuid: u128) -> String {
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        (uuid >> 96) as u32,
+        (uuid >> 80) as u16,
+        (uuid >> 64) as u16,
+        (uuid >> 48) as u16,
+        uuid & 0x0000_ffff_ffff_ffff,
+    )
+}
+
+/// Игрок сохраняется в файл мира: записываем его жажду, насыщение и таймеры,
+/// чтобы после перезахода состояние восстановилось.
+pub fn on_player_save_to_file(player: u128, directory: &std::path::Path) {
+    let state = match players().get(&player).copied() {
+        Some(state) => state,
+        None => return,
+    };
+    let drain_progress = if state.drain_progress.is_finite() {
+        state.drain_progress
+    } else {
+        0.0
+    };
+    let contents = format!(
+        "{}\n{}\n{}\n{}\n",
+        state.thirst(),
+        state.saturation(),
+        drain_progress,
+        state.dehydration_ticks,
+    );
+    let _ = std::fs::create_dir_all(directory);
+    let _ = std::fs::write(state_file(directory, player), contents);
+}
+
+/// Игрок загружается из файла мира: восстанавливаем сохранённое состояние,
+/// если файл существует и корректен. Таймеры анимации/кулдауна сбрасываем.
+pub fn on_player_load_from_file(player: u128, directory: &std::path::Path) {
+    let mut state = std::fs::read_to_string(state_file(directory, player))
+        .ok()
+        .and_then(|contents| parse_state(&contents))
+        .unwrap_or_default();
+    mark_active(&mut state);
+    players().insert(player, state);
+}
+
+fn parse_state(contents: &str) -> Option<ThirstState> {
+    let mut lines = contents.lines();
+    let thirst = lines.next()?.trim().parse::<i32>().ok()?;
+    let saturation = lines
+        .next()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .unwrap_or(INITIAL_SATURATION);
+    let drain_progress = lines
+        .next()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .unwrap_or(0.0);
+    let dehydration_ticks = lines
+        .next()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+
+    let mut state = ThirstState::default();
+    state.thirst = thirst.clamp(0, MAX_THIRST);
+    state.set_saturation(saturation);
+    state.drain_progress = if drain_progress.is_finite() {
+        drain_progress.clamp(0.0, BASE_DRAIN_TICKS)
+    } else {
+        0.0
+    };
+    state.dehydration_ticks = dehydration_ticks.min(DEHYDRATION_INTERVAL);
+    Some(state)
 }
 
 /// Серверный тик игрока: жажда тратится только в Survival, при нуле
@@ -187,7 +275,6 @@ pub fn on_player_tick(game: &mut crate::game::Game<'_>) {
     }
 
     if game.player.is_none() {
-        players().clear();
         return;
     }
 

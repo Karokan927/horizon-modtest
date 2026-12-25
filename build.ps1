@@ -39,7 +39,7 @@ $modToml = @"
 id = "$ModId"
 name = "$ModDisplayName"
 version = "$ModVersion"
-description = "Modular pack: Tree Chopper + Recipe Panel + Thirst."
+description = "Modular pack: Tree Chopper + Recipe Panel + Thirst + Ores + Minimap."
 authors = ["You"]
 api = "0.3"
 side = "server"
@@ -85,6 +85,12 @@ id = "ores_mod"
 file = "crates/horizon-client/src/game.rs"
 name = "ores_logic"
 source = "ores.rs"
+
+[[module]]
+id = "minimap_mod"
+file = "crates/horizon-client/src/game.rs"
+name = "minimap_logic"
+source = "minimap.rs"
 
 [[injection]]
 id = "items_registration"
@@ -252,6 +258,30 @@ bindings = [
 ]
 
 [[injection]]
+id = "thirst_player_save"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::Game<'_>::native_player_save_to_file"
+helper = "hook_thirst_save.rs"
+bindings = [
+  { name = "game", ty = "&mut crate::game::Game<'_>", value = "&mut *self" },
+  { name = "player", ty = "u128", value = "player" },
+  { name = "name", ty = "&str", value = "name" },
+  { name = "directory", ty = "&std::path::Path", value = "directory" },
+]
+
+[[injection]]
+id = "thirst_player_load"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::Game<'_>::native_player_load_from_file"
+helper = "hook_thirst_load.rs"
+bindings = [
+  { name = "game", ty = "&mut crate::game::Game<'_>", value = "&mut *self" },
+  { name = "player", ty = "u128", value = "player" },
+  { name = "name", ty = "&str", value = "name" },
+  { name = "directory", ty = "&std::path::Path", value = "directory" },
+]
+
+[[injection]]
 id = "thirst_water_click"
 kind = "HEAD"
 target = "horizon_client::game::native_hooks::Game<'_>::native_right_click_block"
@@ -299,6 +329,85 @@ bindings = [
   { name = "claimed", ty = "&mut bool", value = "claimed" },
 ]
 
+[[injection]]
+id = "minimap_key"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::Game<'_>::native_key"
+helper = "hook_minimap_key.rs"
+bindings = [
+  { name = "game", ty = "&mut crate::game::Game<'_>", value = "&mut *self" },
+  { name = "key", ty = "&str", value = "key" },
+  { name = "pressed", ty = "bool", value = "pressed" },
+]
+
+[[injection]]
+id = "minimap_wheel"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::Game<'_>::native_wheel"
+helper = "hook_minimap_wheel.rs"
+bindings = [
+  { name = "game", ty = "&mut crate::game::Game<'_>", value = "&mut *self" },
+  { name = "steps", ty = "f32", value = "steps" },
+  { name = "claimed", ty = "&mut bool", value = "claimed" },
+]
+
+[[injection]]
+id = "minimap_screen_render"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::Game<'_>::native_screen_render_post"
+helper = "hook_minimap_screen_render.rs"
+bindings = [
+  { name = "game", ty = "&crate::game::Game<'_>", value = "self" },
+  { name = "batch", ty = "&mut horizon_client::hud::HudBatch", value = "batch" },
+]
+
+[[injection]]
+id = "minimap_screen_scroll"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::Game<'_>::native_screen_mouse_scrolled_pre"
+helper = "hook_minimap_screen_scroll.rs"
+bindings = [
+  { name = "game", ty = "&crate::game::Game<'_>", value = "self" },
+  { name = "scroll", ty = "[f64; 2]", value = "scroll" },
+  { name = "canceled", ty = "&mut bool", value = "canceled" },
+]
+
+[[injection]]
+id = "minimap_screen_drag"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::Game<'_>::native_screen_mouse_dragged_pre"
+helper = "hook_minimap_screen_drag.rs"
+bindings = [
+  { name = "game", ty = "&crate::game::Game<'_>", value = "self" },
+  { name = "rect", ty = "[f32; 4]", value = "screen.rect" },
+  { name = "button", ty = "i32", value = "button" },
+  { name = "delta", ty = "[f32; 2]", value = "delta" },
+  { name = "canceled", ty = "&mut bool", value = "canceled" },
+]
+
+[[injection]]
+id = "minimap_screen_press"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::Game<'_>::native_screen_mouse_button_pressed_pre"
+helper = "hook_minimap_screen_press.rs"
+bindings = [
+  { name = "game", ty = "&crate::game::Game<'_>", value = "self" },
+  { name = "rect", ty = "[f32; 4]", value = "screen.rect" },
+  { name = "mouse", ty = "[f32; 2]", value = "screen.mouse" },
+  { name = "button", ty = "i32", value = "button" },
+  { name = "canceled", ty = "&mut bool", value = "canceled" },
+]
+
+[[injection]]
+id = "minimap_screen_release"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::Game<'_>::native_screen_mouse_button_released_pre"
+helper = "hook_minimap_screen_release.rs"
+bindings = [
+  { name = "game", ty = "&crate::game::Game<'_>", value = "self" },
+  { name = "button", ty = "i32", value = "button" },
+]
+
 "@
 [System.IO.File]::WriteAllText((Join-Path $mixinDir "horizon-mixin.toml"), $mixinToml)
 
@@ -308,6 +417,7 @@ Copy-Item -Path (Join-Path (Get-Location) "src\mechanics\recipe_panel.rs") -Dest
 Copy-Item -Path (Join-Path (Get-Location) "src\mechanics\thirst.rs") -Destination (Join-Path $mixinDir "thirst.rs") -Force
 Copy-Item -Path (Join-Path (Get-Location) "src\mechanics\items.rs") -Destination (Join-Path $mixinDir "items.rs") -Force
 Copy-Item -Path (Join-Path (Get-Location) "src\mechanics\ores.rs") -Destination (Join-Path $mixinDir "ores.rs") -Force
+Copy-Item -Path (Join-Path (Get-Location) "src\mechanics\minimap.rs") -Destination (Join-Path $mixinDir "minimap.rs") -Force
 
 # 4b. Копируем ресурсы и датапак мода (текстуры, модели, рецепты)
 $assetsSrc = Join-Path (Get-Location) "assets"
@@ -356,6 +466,7 @@ fn call_ores_chunk_load(
 $hookWorldReset = @'
 fn call_world_reset(phase: crate::mod_api::WorldPhase) {
     crate::game::thirst_logic::on_world_lifecycle(phase);
+    crate::game::minimap_logic::on_world_lifecycle(phase);
 }
 '@
 [System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_world_reset.rs"), $hookWorldReset)
@@ -363,6 +474,7 @@ fn call_world_reset(phase: crate::mod_api::WorldPhase) {
 $hookRecipePanel = @'
 fn call_recipe_panel_tick(game: &mut crate::game::Game<'_>) {
     crate::game::recipe_panel_logic::on_tick(game);
+    crate::game::minimap_logic::on_tick(game);
 }
 '@
 [System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_recipe_panel.rs"), $hookRecipePanel)
@@ -443,9 +555,86 @@ fn call_thirst_hud(
     batch: &mut horizon_client::hud::HudBatch,
 ) {
     crate::game::thirst_logic::on_gui_layer_post(game, layer, batch);
+    crate::game::minimap_logic::on_gui_layer_post(game, layer, batch);
 }
 '@
 [System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_thirst_hud.rs"), $hookThirstHud)
+
+$hookMinimapKey = @'
+fn call_minimap_key(
+    game: &mut crate::game::Game<'_>,
+    key: &str,
+    pressed: bool,
+) {
+    crate::game::minimap_logic::on_key(game, key, pressed);
+}
+'@
+[System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_minimap_key.rs"), $hookMinimapKey)
+
+$hookMinimapWheel = @'
+fn call_minimap_wheel(
+    game: &mut crate::game::Game<'_>,
+    steps: f32,
+    claimed: &mut bool,
+) {
+    crate::game::minimap_logic::on_wheel(game, steps, claimed);
+}
+'@
+[System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_minimap_wheel.rs"), $hookMinimapWheel)
+
+$hookMinimapScreenRender = @'
+fn call_minimap_screen_render(
+    game: &crate::game::Game<'_>,
+    batch: &mut horizon_client::hud::HudBatch,
+) {
+    crate::game::minimap_logic::on_screen_render_post(game, batch);
+}
+'@
+[System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_minimap_screen_render.rs"), $hookMinimapScreenRender)
+
+$hookMinimapScreenScroll = @'
+fn call_minimap_screen_scroll(
+    game: &crate::game::Game<'_>,
+    scroll: [f64; 2],
+    canceled: &mut bool,
+) {
+    crate::game::minimap_logic::on_screen_scroll(game, scroll, canceled);
+}
+'@
+[System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_minimap_screen_scroll.rs"), $hookMinimapScreenScroll)
+
+$hookMinimapScreenDrag = @'
+fn call_minimap_screen_drag(
+    game: &crate::game::Game<'_>,
+    rect: [f32; 4],
+    button: i32,
+    delta: [f32; 2],
+    canceled: &mut bool,
+) {
+    crate::game::minimap_logic::on_screen_drag(game, rect, button, delta, canceled);
+}
+'@
+[System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_minimap_screen_drag.rs"), $hookMinimapScreenDrag)
+
+$hookMinimapScreenPress = @'
+fn call_minimap_screen_press(
+    game: &crate::game::Game<'_>,
+    rect: [f32; 4],
+    mouse: [f32; 2],
+    button: i32,
+    canceled: &mut bool,
+) {
+    crate::game::minimap_logic::on_screen_press(game, rect, mouse, button, canceled);
+}
+'@
+[System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_minimap_screen_press.rs"), $hookMinimapScreenPress)
+
+$hookMinimapScreenRelease = @'
+fn call_minimap_screen_release(game: &crate::game::Game<'_>, button: i32) {
+    crate::game::minimap_logic::on_screen_release(game, button);
+}
+'@
+[System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_minimap_screen_release.rs"), $hookMinimapScreenRelease)
 
 $hookThirstUseItem = @'
 fn call_thirst_use_item(
@@ -467,6 +656,32 @@ fn call_thirst_respawn(
 }
 '@
 [System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_thirst_respawn.rs"), $hookThirstRespawn)
+
+$hookThirstSave = @'
+fn call_thirst_save(
+    game: &mut crate::game::Game<'_>,
+    player: u128,
+    name: &str,
+    directory: &std::path::Path,
+) {
+    let _ = (game, name);
+    crate::game::thirst_logic::on_player_save_to_file(player, directory);
+}
+'@
+[System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_thirst_save.rs"), $hookThirstSave)
+
+$hookThirstLoad = @'
+fn call_thirst_load(
+    game: &mut crate::game::Game<'_>,
+    player: u128,
+    name: &str,
+    directory: &std::path::Path,
+) {
+    let _ = (game, name);
+    crate::game::thirst_logic::on_player_load_from_file(player, directory);
+}
+'@
+[System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_thirst_load.rs"), $hookThirstLoad)
 
 $hookThirstWaterClick = @'
 fn call_thirst_water_click(

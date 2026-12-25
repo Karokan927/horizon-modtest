@@ -1,5 +1,5 @@
 {
-  "$schema": "https://opencode.ai",
+  "$schema": "https://opencode.ai/config.json",
   "compaction": {
     "auto": true,
     "prune": true
@@ -12,6 +12,40 @@
     }
   },
   "provider": {
+    "ai-bridge": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "AI Bridge",
+      "options": {
+        "baseURL": "http://127.0.0.1:4317/v1",
+        "apiKey": "ai-bridge"
+      },
+      "models": {
+        "bridge-auto": {
+          "name": "AI Bridge (Auto)",
+          "tools": true
+        },
+        "bridge-gemini": {
+          "name": "AI Bridge (Gemini)",
+          "tools": true
+        },
+        "bridge-deepseek": {
+          "name": "AI Bridge (DeepSeek)",
+          "tools": true
+        },
+        "bridge-qwen": {
+          "name": "AI Bridge (Qwen)",
+          "tools": true
+        },
+        "bridge-chatgpt": {
+          "name": "AI Bridge (ChatGPT)",
+          "tools": true
+        },
+        "bridge-claude": {
+          "name": "AI Bridge (Claude)",
+          "tools": true
+        }
+      }
+    },
     "ollama": {
       "npm": "@ai-sdk/openai-compatible",
       "options": {
@@ -25,5 +59,7 @@
         }
       }
     }
-  }
+  },
+  "model": "ai-bridge/bridge-auto",
+  "small_model": "ai-bridge/bridge-auto"
 }

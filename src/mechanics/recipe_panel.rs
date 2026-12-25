@@ -1,5 +1,6 @@
 use horizon_client::hud::{HudBatch, rgba};
 use horizon_client::items::ItemStack;
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -32,6 +33,9 @@ struct CenterRecipe {
     height: usize,
     slots: Vec<Vec<(String, u32)>>,
     results: Vec<(String, u32)>,
+    book_id: i32,
+    crafting: bool,
+    shapeless: bool,
 }
 
 #[derive(Default)]
@@ -336,13 +340,32 @@ fn open_recipe_for_item(game: &mut crate::game::Game<'_>, target_id: &str, push_
             })
             .collect();
 
+        let crafting = matches!(
+            recipe.kind,
+            Kind::CraftingShaped | Kind::CraftingShapeless
+        );
+        let shapeless = matches!(recipe.kind, Kind::CraftingShapeless);
+        let (width, height) = if shapeless {
+            let n = slots.len().max(1);
+            let w = n.min(3);
+            (w, (n + w - 1) / w)
+        } else {
+            (
+                (recipe.width as usize).max(1),
+                (recipe.height as usize).max(1),
+            )
+        };
+
         found.push(CenterRecipe {
             station_item,
             station_name,
-            width: (recipe.width as usize).max(1),
-            height: (recipe.height as usize).max(1),
+            width,
+            height,
             slots,
             results,
+            book_id: recipe.book_id,
+            crafting,
+            shapeless,
         });
     }
 
@@ -402,8 +425,85 @@ fn center_modal_rect(batch: &HudBatch) -> [f32; 4] {
     [x, y, w, h]
 }
 
+fn plus_button_rect(mx: f32, my: f32) -> [f32; 4] {
+    [mx + 148.0, my + 68.0, 20.0, 20.0]
+}
+
 fn inside(p: (f32, f32), [x, y, w, h]: [f32; 4]) -> bool {
     p.0 >= x && p.1 >= y && p.0 < x + w && p.1 < y + h
+}
+
+fn assign_ingredients(
+    needs: &[Vec<(String, u32)>],
+    idx: usize,
+    have: &mut HashMap<String, u32>,
+    budget: &mut u32,
+) -> bool {
+    if idx >= needs.len() {
+        return true;
+    }
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    for (id, count) in &needs[idx] {
+        let need = (*count).max(1);
+        let available = have.get(id).copied().unwrap_or(0);
+        if available < need {
+            continue;
+        }
+        if let Some(slot) = have.get_mut(id) {
+            *slot = available - need;
+        } else {
+            continue;
+        }
+        if assign_ingredients(needs, idx + 1, have, budget) {
+            return true;
+        }
+        if let Some(slot) = have.get_mut(id) {
+            *slot = available;
+        }
+    }
+    false
+}
+
+fn enough_resources(game: &crate::game::Game<'_>, rec: &CenterRecipe) -> bool {
+    let mut have: HashMap<String, u32> = HashMap::new();
+    for stack in game.inventory.iter().flatten() {
+        *have.entry(stack.item.to_string()).or_insert(0) += stack.count;
+    }
+    let mut needs: Vec<Vec<(String, u32)>> = rec
+        .slots
+        .iter()
+        .filter(|opts| !opts.is_empty())
+        .map(|opts| {
+            opts.iter()
+                .map(|(id, count)| (id.clone(), (*count).max(1)))
+                .collect()
+        })
+        .collect();
+    needs.sort_by_key(|opts| opts.len());
+    let mut budget = 20_000u32;
+    assign_ingredients(&needs, 0, &mut have, &mut budget)
+}
+
+fn can_place_recipe(game: &crate::game::Game<'_>, rec: &CenterRecipe) -> bool {
+    if !rec.crafting || rec.book_id < 0 || !game.mod_recipe_screen() {
+        return false;
+    }
+    let grid = game.craft_size.max(1);
+    if game.creative && grid != 3 {
+        return false;
+    }
+    if rec.shapeless {
+        let used = rec.slots.iter().filter(|opts| !opts.is_empty()).count();
+        if used > grid * grid {
+            return false;
+        }
+    } else if rec.width.max(1) > grid || rec.height.max(1) > grid {
+        return false;
+    }
+    enough_resources(game, rec)
 }
 
 pub fn on_mouse_press(game: &mut crate::game::Game<'_>, right: bool) -> bool {
@@ -452,6 +552,7 @@ pub fn on_mouse_press(game: &mut crate::game::Game<'_>, right: bool) -> bool {
     }
 
     let mut clicked_ingredient: Option<String> = None;
+    let mut clicked_plus: Option<i32> = None;
     let mut handled_modal = false;
 
     if let Ok(mut guard) = RECIPE_MODAL.lock()
@@ -486,23 +587,39 @@ pub fn on_mouse_press(game: &mut crate::game::Game<'_>, right: bool) -> bool {
             }
 
             if let Some(rec) = recipes.get(*page) {
-                let grid_x = mx + 34.0;
-                let grid_y = my + 50.0;
-                for (idx, opts) in rec.slots.iter().enumerate() {
-                    let Some((first_id, _)) = opts.first() else {
-                        continue;
-                    };
-                    let col = idx % rec.width;
-                    let row = idx / rec.width;
-                    let sx = grid_x + col as f32 * 18.0;
-                    let sy = grid_y + row as f32 * 18.0;
-                    if inside(cursor, [sx, sy, 18.0, 18.0]) {
-                        clicked_ingredient = Some(first_id.clone());
-                        break;
+                if !right && rec.crafting && inside(cursor, plus_button_rect(mx, my)) {
+                    if can_place_recipe(game, rec) {
+                        clicked_plus = Some(rec.book_id);
+                    }
+                } else {
+                    let grid_x = mx + 34.0;
+                    let grid_y = my + 50.0;
+                    for (idx, opts) in rec.slots.iter().enumerate() {
+                        let Some((first_id, _)) = opts.first() else {
+                            continue;
+                        };
+                        let col = idx % rec.width;
+                        let row = idx / rec.width;
+                        if row >= rec.height {
+                            continue;
+                        }
+                        let sx = grid_x + col as f32 * 18.0;
+                        let sy = grid_y + row as f32 * 18.0;
+                        if inside(cursor, [sx, sy, 18.0, 18.0]) {
+                            clicked_ingredient = Some(first_id.clone());
+                            break;
+                        }
                     }
                 }
             }
         }
+    }
+
+    if let Some(book_id) = clicked_plus {
+        game.audio
+            .play("minecraft:ui.button.click", None, 0.25, 1.0);
+        game.native_transfer_recipe(book_id);
+        return true;
     }
 
     if let Some(ing_id) = clicked_ingredient {
@@ -657,6 +774,34 @@ pub fn on_draw_overlay(game: &mut crate::game::Game<'_>, batch: &mut HudBatch) {
                 batch.fill(&game.gui.atlas, res_x + 1.0, res_y + 1.0, 16.0, 16.0, rgba(255, 255, 255, 110));
                 hovered_tooltip = Some(st);
             }
+        }
+
+        if rec.crafting {
+            let plus = plus_button_rect(mx, my);
+            let enabled = can_place_recipe(game, rec);
+            let hovered = inside(cursor, plus);
+            let sprite = match (enabled, hovered) {
+                (false, _) => "gui/sprites/widget/button_disabled",
+                (true, true) => "gui/sprites/widget/button_highlighted",
+                (true, false) => "gui/sprites/widget/button",
+            };
+            let atlas = &game.gui.atlas;
+            horizon_client::ui::nine_slice(
+                batch,
+                atlas,
+                sprite,
+                plus[0],
+                plus[1],
+                plus[2],
+                plus[3],
+                u32::MAX,
+            );
+            let color = if enabled {
+                u32::MAX
+            } else {
+                rgba(160, 160, 160, 255)
+            };
+            batch.text(atlas, "+", plus[0] + 7.0, plus[1] + 6.0, color, true);
         }
 
                if recipes.len() > 1 {
