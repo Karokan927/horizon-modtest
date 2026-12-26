@@ -138,6 +138,7 @@ kind = "HEAD"
 target = "horizon_client::game::native_hooks::Game<'_>::native_world_lifecycle"
 helper = "hook_world_reset.rs"
 bindings = [
+  { name = "game", ty = "&mut crate::game::Game<'_>", value = "&mut *self" },
   { name = "phase", ty = "crate::mod_api::WorldPhase", value = "phase" },
 ]
 
@@ -379,7 +380,7 @@ target = "horizon_client::game::native_hooks::Game<'_>::native_screen_mouse_drag
 helper = "hook_minimap_screen_drag.rs"
 bindings = [
   { name = "game", ty = "&crate::game::Game<'_>", value = "self" },
-  { name = "rect", ty = "[f32; 4]", value = "screen.rect" },
+  { name = "screen", ty = "&crate::mod_api::NativeScreenView<'_>", value = "screen" },
   { name = "button", ty = "i32", value = "button" },
   { name = "delta", ty = "[f32; 2]", value = "delta" },
   { name = "canceled", ty = "&mut bool", value = "canceled" },
@@ -392,8 +393,7 @@ target = "horizon_client::game::native_hooks::Game<'_>::native_screen_mouse_butt
 helper = "hook_minimap_screen_press.rs"
 bindings = [
   { name = "game", ty = "&crate::game::Game<'_>", value = "self" },
-  { name = "rect", ty = "[f32; 4]", value = "screen.rect" },
-  { name = "mouse", ty = "[f32; 2]", value = "screen.mouse" },
+  { name = "screen", ty = "&crate::mod_api::NativeScreenView<'_>", value = "screen" },
   { name = "button", ty = "i32", value = "button" },
   { name = "canceled", ty = "&mut bool", value = "canceled" },
 ]
@@ -464,9 +464,12 @@ fn call_ores_chunk_load(
 [System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_ores_chunk_load.rs"), $hookOresChunkLoad)
 
 $hookWorldReset = @'
-fn call_world_reset(phase: crate::mod_api::WorldPhase) {
+fn call_world_reset(
+    game: &mut crate::game::Game<'_>,
+    phase: crate::mod_api::WorldPhase,
+) {
     crate::game::thirst_logic::on_world_lifecycle(phase);
-    crate::game::minimap_logic::on_world_lifecycle(phase);
+    crate::game::minimap_logic::on_world_lifecycle(game, phase);
 }
 '@
 [System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_world_reset.rs"), $hookWorldReset)
@@ -606,12 +609,19 @@ fn call_minimap_screen_scroll(
 $hookMinimapScreenDrag = @'
 fn call_minimap_screen_drag(
     game: &crate::game::Game<'_>,
-    rect: [f32; 4],
+    screen: &crate::mod_api::NativeScreenView<'_>,
     button: i32,
     delta: [f32; 2],
     canceled: &mut bool,
 ) {
-    crate::game::minimap_logic::on_screen_drag(game, rect, button, delta, canceled);
+    crate::game::minimap_logic::on_screen_drag(
+        game,
+        screen.rect,
+        screen.mouse,
+        button,
+        delta,
+        canceled,
+    );
 }
 '@
 [System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_minimap_screen_drag.rs"), $hookMinimapScreenDrag)
@@ -619,12 +629,17 @@ fn call_minimap_screen_drag(
 $hookMinimapScreenPress = @'
 fn call_minimap_screen_press(
     game: &crate::game::Game<'_>,
-    rect: [f32; 4],
-    mouse: [f32; 2],
+    screen: &crate::mod_api::NativeScreenView<'_>,
     button: i32,
     canceled: &mut bool,
 ) {
-    crate::game::minimap_logic::on_screen_press(game, rect, mouse, button, canceled);
+    crate::game::minimap_logic::on_screen_press(
+        game,
+        screen.rect,
+        screen.mouse,
+        button,
+        canceled,
+    );
 }
 '@
 [System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_minimap_screen_press.rs"), $hookMinimapScreenPress)
@@ -664,8 +679,9 @@ fn call_thirst_save(
     name: &str,
     directory: &std::path::Path,
 ) {
-    let _ = (game, name);
+    let _ = name;
     crate::game::thirst_logic::on_player_save_to_file(player, directory);
+    crate::game::minimap_logic::on_world_save(game);
 }
 '@
 [System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_thirst_save.rs"), $hookThirstSave)

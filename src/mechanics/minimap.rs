@@ -1,21 +1,56 @@
 use horizon_client::hud::HudBatch;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-const MAP_PIXELS: usize = 256;
+const MAP_PIXELS: usize = 1024;
+const MIN_VIEW_BLOCKS: f32 = 32.0;
+const MAX_VIEW_BLOCKS: f32 = 768.0;
+const DEFAULT_VIEW_BLOCKS: f32 = 512.0;
+const ZOOM_WHEEL_FACTOR: f32 = 1.15;
+const POINTER_REFERENCE_VIEW: f32 = 64.0;
+const SAMPLE_RADIUS: i32 = 512;
+const MAP_RECENTER_DISTANCE: i32 = 128;
 const MAP_REBUILD_DISTANCE: i32 = 64;
 const MAP_REBUILD_INTERVAL: Duration = Duration::from_secs(5);
+const MAP_DIR_NAME: &str = "recipes";
+const MAP_FILE_NAME: &str = "minimap.bin";
+const MAP_FILE_MAGIC: &[u8; 8] = b"RCPMAP01";
+const CHUNK_PIXELS: usize = 16 * 16;
 const HUD_SIZE: f32 = 96.0;
 const MOD_ID: &str = "recipes";
 const MOD_IMAGE_SPRITE: &str = "horizon/modimage";
-const ZOOM_BLOCKS: [f32; 3] = [64.0, 128.0, 256.0];
+const SPRITE_MARKER: &str = "recipes:gui/minimap/marker";
+const SPRITE_MARKS_BUTTON: &str = "recipes:gui/minimap/marks_button";
+const SPRITE_PASSIVE_MOBS: &str = "recipes:gui/minimap/passive_mobs_button";
+const SPRITE_HOSTILE_MOBS: &str = "recipes:gui/minimap/hostile_mobs_button";
+const SPRITE_POINTER: &str = "recipes:gui/minimap/pointer";
+const SPRITE_SETTINGS: &str = "recipes:gui/minimap/settings";
+const ICON_BUTTON_SIZE: f32 = 24.0;
+const MAX_MOB_LIMIT: usize = 64;
+const ZOOM_SLIDER_CX: f32 = 20.0;
+const ZOOM_SLIDER_PAD: f32 = 24.0;
 const UNLOADED_RGBA: [u8; 4] = [88, 92, 96, 255];
 const UNLOADED_ARGB: u32 = 0xFF585C60;
 const MARK_BUTTON_LABEL: &str = "Поставить метку";
 const MARKS_BUTTON_LABEL: &str = "Метки";
+const SETTINGS_LABEL: &str = "Настройки";
+const SETTINGS_PASSIVE_MOBS_LABEL: &str = "Мирные мобы на карте";
+const SETTINGS_HOSTILE_MOBS_LABEL: &str = "Враждебные мобы на карте";
+const SETTINGS_HINT_1: &str = "Введите число от 0 до 64.";
+const SETTINGS_HINT_2: &str = "Мобы сверх лимита не рисуются на карте.";
 const MARK_FIND_LABEL: &str = "Найти";
+const MARK_TELEPORT_LABEL: &str = "Телепорт";
 const MARK_DELETE_LABEL: &str = "Удалить";
+const CHEATS_DISABLED_TOOLTIP: &str = "В мире отключены читы (использование команд)";
+const MOB_PASSIVE_LABEL: &str = "Мирные";
+const MOB_HOSTILE_LABEL: &str = "Враждебные";
+const MOB_PASSIVE_COLOR: u32 = 0xFF2ECC40;
+const MOB_HOSTILE_COLOR: u32 = 0xFFE53935;
+const MOB_OUTLINE_COLOR: u32 = 0xDD000000;
 const FULLMAP_TOP: f32 = 32.0;
 const FULLMAP_BOTTOM: f32 = 28.0;
 const BOTTOM_BAR_HEIGHT: f32 = 26.0;
@@ -24,6 +59,7 @@ const BOTTOM_BAR_HEIGHT: f32 = 26.0;
 struct MapMark {
     x: f64,
     z: f64,
+    surface_y: Option<f64>,
     dimension: &'static str,
 }
 
@@ -37,6 +73,21 @@ struct ContextMenu {
     button_h: f32,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ChunkTile {
+    colors: [u32; CHUNK_PIXELS],
+    heights: [i16; CHUNK_PIXELS],
+}
+
+impl ChunkTile {
+    fn empty() -> Self {
+        Self {
+            colors: [0; CHUNK_PIXELS],
+            heights: [0; CHUNK_PIXELS],
+        }
+    }
+}
+
 struct MapImage {
     origin_x: i32,
     origin_z: i32,
@@ -45,19 +96,35 @@ struct MapImage {
     dimension: String,
     pixels: Vec<u8>,
     version: u64,
-    built_at: Instant,
+    tiles_revision: u64,
 }
 
 struct MinimapState {
     map: Option<MapImage>,
+    tiles: HashMap<String, HashMap<[i32; 2], ChunkTile>>,
+    tiles_revision: u64,
+    cache_dirty: bool,
+    map_path: Option<PathBuf>,
+    last_sample: Option<Instant>,
+    last_sample_pos: (i32, i32),
     fullmap_open: bool,
-    zoom_idx: usize,
+    view_blocks: f32,
     pan_x: f64,
     pan_z: f64,
     marks: Vec<MapMark>,
     marks_panel_open: bool,
+    settings_panel_open: bool,
+    settings_focus_hostile: bool,
+    passive_mob_limit: usize,
+    passive_mob_input: String,
+    hostile_mob_limit: usize,
+    hostile_mob_input: String,
+    show_passive_mobs: bool,
+    show_hostile_mobs: bool,
+    pending_chat: Option<String>,
     context_menu: Option<ContextMenu>,
     drag_suppressed: bool,
+    slider_dragging: bool,
     uploaded_version: u64,
 }
 
@@ -65,14 +132,30 @@ impl Default for MinimapState {
     fn default() -> Self {
         Self {
             map: None,
+            tiles: HashMap::new(),
+            tiles_revision: 0,
+            cache_dirty: false,
+            map_path: None,
+            last_sample: None,
+            last_sample_pos: (0, 0),
             fullmap_open: false,
-            zoom_idx: ZOOM_BLOCKS.len() - 1,
+            view_blocks: DEFAULT_VIEW_BLOCKS,
             pan_x: 0.0,
             pan_z: 0.0,
             marks: Vec::new(),
             marks_panel_open: false,
+            settings_panel_open: false,
+            settings_focus_hostile: false,
+            passive_mob_limit: MAX_MOB_LIMIT,
+            passive_mob_input: MAX_MOB_LIMIT.to_string(),
+            hostile_mob_limit: MAX_MOB_LIMIT,
+            hostile_mob_input: MAX_MOB_LIMIT.to_string(),
+            show_passive_mobs: true,
+            show_hostile_mobs: true,
+            pending_chat: None,
             context_menu: None,
             drag_suppressed: false,
+            slider_dragging: false,
             uploaded_version: 0,
         }
     }
@@ -85,18 +168,91 @@ fn state() -> MutexGuard<'static, MinimapState> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub fn on_world_lifecycle(_phase: crate::mod_api::WorldPhase) {
-    let mut st = state();
+fn reset_map_ui(st: &mut MinimapState) {
     st.map = None;
     st.fullmap_open = false;
     st.uploaded_version = 0;
-    st.zoom_idx = ZOOM_BLOCKS.len() - 1;
+    st.view_blocks = DEFAULT_VIEW_BLOCKS;
     st.pan_x = 0.0;
     st.pan_z = 0.0;
     st.marks.clear();
     st.marks_panel_open = false;
+    st.settings_panel_open = false;
+    st.settings_focus_hostile = false;
+    st.pending_chat = None;
     st.context_menu = None;
     st.drag_suppressed = false;
+    st.slider_dragging = false;
+}
+
+fn clear_world_state(st: &mut MinimapState) {
+    reset_map_ui(st);
+    st.tiles.clear();
+    st.tiles_revision = 0;
+    st.cache_dirty = false;
+    st.map_path = None;
+    st.last_sample = None;
+    st.last_sample_pos = (0, 0);
+}
+
+pub fn on_world_lifecycle(game: &mut crate::game::Game<'_>, phase: crate::mod_api::WorldPhase) {
+    use crate::mod_api::WorldPhase;
+    if phase == WorldPhase::WorldOpenReady {
+        let path = game
+            .native_world_dir()
+            .map(|dir| dir.join(MAP_DIR_NAME).join(MAP_FILE_NAME));
+        let tiles = match &path {
+            Some(file) => load_map_cache(file),
+            None => HashMap::new(),
+        };
+        let mut st = state();
+        reset_map_ui(&mut st);
+        st.tiles_revision = if tiles.is_empty() { 0 } else { 1 };
+        st.tiles = tiles;
+        st.cache_dirty = false;
+        st.map_path = path;
+        st.last_sample = None;
+        st.last_sample_pos = (0, 0);
+        return;
+    }
+    if phase == WorldPhase::WorldCloseFinal || phase == WorldPhase::WorldCloseFailed {
+        let mut st = state();
+        if st.cache_dirty {
+            let path = st.map_path.clone().or_else(|| {
+                game.native_world_dir()
+                    .map(|dir| dir.join(MAP_DIR_NAME).join(MAP_FILE_NAME))
+            });
+            if let Some(file) = path {
+                if save_map_cache(&file, &st.tiles) {
+                    st.cache_dirty = false;
+                }
+            }
+        }
+        clear_world_state(&mut st);
+        return;
+    }
+    let mut st = state();
+    clear_world_state(&mut st);
+}
+
+pub fn on_world_save(game: &crate::game::Game<'_>) {
+    let mut st = state();
+    if !st.cache_dirty {
+        return;
+    }
+    let path = st.map_path.clone().or_else(|| {
+        game.native_world_dir()
+            .map(|dir| dir.join(MAP_DIR_NAME).join(MAP_FILE_NAME))
+    });
+    let Some(file) = path else {
+        return;
+    };
+    if save_map_cache(&file, &st.tiles) {
+        st.cache_dirty = false;
+        if st.map_path.is_none() {
+            st.map_path = Some(file);
+        }
+    }
 }
 
 pub fn on_key(game: &mut crate::game::Game<'_>, key: &str, pressed: bool) {
@@ -108,8 +264,27 @@ pub fn on_key(game: &mut crate::game::Game<'_>, key: &str, pressed: bool) {
         let mut st = state();
         st.fullmap_open = false;
         st.marks_panel_open = false;
+        st.settings_panel_open = false;
+        st.settings_focus_hostile = false;
         st.context_menu = None;
+        st.slider_dragging = false;
         return;
+    }
+    if game.native_mod_screen() == Some(MOD_ID) {
+        if key == "key.keyboard.backspace" {
+            let mut st = state();
+            if st.settings_panel_open {
+                edit_active_mob_limit_backspace(&mut st);
+            }
+            return;
+        }
+        if let Some(digit) = key_digit(key) {
+            let mut st = state();
+            if st.settings_panel_open {
+                edit_active_mob_limit_digit(&mut st, digit);
+            }
+            return;
+        }
     }
     if key != "key.keyboard.m" {
         return;
@@ -117,7 +292,10 @@ pub fn on_key(game: &mut crate::game::Game<'_>, key: &str, pressed: bool) {
     if game.native_mod_screen() == Some(MOD_ID) {
         let mut st = state();
         st.fullmap_open = false;
+        st.settings_panel_open = false;
+        st.settings_focus_hostile = false;
         st.context_menu = None;
+        st.slider_dragging = false;
         drop(st);
         game.native_mod_screen_close(MOD_ID);
         return;
@@ -130,23 +308,88 @@ pub fn on_key(game: &mut crate::game::Game<'_>, key: &str, pressed: bool) {
     ensure_uploaded(game, &mut st);
     if game.native_mod_screen_open(MOD_ID) {
         st.fullmap_open = true;
-        st.zoom_idx = ZOOM_BLOCKS.len() - 1;
+        st.view_blocks = DEFAULT_VIEW_BLOCKS;
         st.pan_x = 0.0;
         st.pan_z = 0.0;
         st.marks_panel_open = false;
+        st.settings_panel_open = false;
+        st.settings_focus_hostile = false;
         st.context_menu = None;
         st.drag_suppressed = false;
+        st.slider_dragging = false;
+    }
+}
+
+fn key_digit(key: &str) -> Option<u8> {
+    let rest = key.strip_prefix("key.keyboard.")?;
+    let rest = rest.strip_prefix("keypad.").unwrap_or(rest);
+    let bytes = rest.as_bytes();
+    (bytes.len() == 1 && bytes[0].is_ascii_digit()).then(|| bytes[0] - b'0')
+}
+
+fn edit_active_mob_limit_digit(st: &mut MinimapState, digit: u8) {
+    let hostile = st.settings_focus_hostile;
+    let current = if hostile {
+        st.hostile_mob_input.clone()
+    } else {
+        st.passive_mob_input.clone()
+    };
+    let candidate = if current == "0" {
+        digit.to_string()
+    } else {
+        format!("{}{}", current, digit)
+    };
+    if let Ok(value) = candidate.parse::<usize>() {
+        if value <= MAX_MOB_LIMIT {
+            if hostile {
+                st.hostile_mob_input = candidate;
+                st.hostile_mob_limit = value;
+            } else {
+                st.passive_mob_input = candidate;
+                st.passive_mob_limit = value;
+            }
+        }
+    }
+}
+
+fn edit_active_mob_limit_backspace(st: &mut MinimapState) {
+    let hostile = st.settings_focus_hostile;
+    let mut text = if hostile {
+        st.hostile_mob_input.clone()
+    } else {
+        st.passive_mob_input.clone()
+    };
+    text.pop();
+    if text.is_empty() {
+        text.push('0');
+    }
+    let value = text.parse::<usize>().unwrap_or(0).min(MAX_MOB_LIMIT);
+    if hostile {
+        st.hostile_mob_input = text;
+        st.hostile_mob_limit = value;
+    } else {
+        st.passive_mob_input = text;
+        st.passive_mob_limit = value;
     }
 }
 
 pub fn on_tick(game: &mut crate::game::Game<'_>) {
-    if game.native_mod_screen() != Some(MOD_ID) {
-        let mut st = state();
-        st.context_menu = None;
-        st.drag_suppressed = false;
+    // Server-side Game (singleplayer integrated server): UI state belongs to
+    // the window's Game, so its tick must not clear the context menu or eat
+    // the queued chat command.
+    if !game.native_window() {
         return;
     }
     let mut st = state();
+    if let Some(command) = st.pending_chat.take() {
+        let _ = game.native_send_chat(&command);
+    }
+    if game.native_mod_screen() != Some(MOD_ID) {
+        st.context_menu = None;
+        st.drag_suppressed = false;
+        st.slider_dragging = false;
+        return;
+    }
     ensure_map(game, &mut st);
     ensure_uploaded(game, &mut st);
 }
@@ -156,19 +399,11 @@ pub fn on_wheel(game: &mut crate::game::Game<'_>, steps: f32, claimed: &mut bool
         return;
     }
     let mut st = state();
-    if steps > 0.0 {
-        st.zoom_idx = st.zoom_idx.saturating_sub(1);
-    } else {
-        st.zoom_idx = (st.zoom_idx + 1).min(ZOOM_BLOCKS.len() - 1);
-    }
+    apply_zoom_steps(&mut st.view_blocks, steps);
     *claimed = true;
 }
 
-pub fn on_screen_scroll(
-    game: &crate::game::Game<'_>,
-    scroll: [f64; 2],
-    canceled: &mut bool,
-) {
+pub fn on_screen_scroll(game: &crate::game::Game<'_>, scroll: [f64; 2], canceled: &mut bool) {
     if game.native_mod_screen() != Some(MOD_ID) {
         return;
     }
@@ -177,11 +412,7 @@ pub fn on_screen_scroll(
         return;
     }
     let mut st = state();
-    if dy > 0.0 {
-        st.zoom_idx = st.zoom_idx.saturating_sub(1);
-    } else {
-        st.zoom_idx = (st.zoom_idx + 1).min(ZOOM_BLOCKS.len() - 1);
-    }
+    apply_zoom_steps(&mut st.view_blocks, dy as f32);
     st.context_menu = None;
     *canceled = true;
 }
@@ -206,7 +437,7 @@ pub fn on_screen_press(
     if button == 1 {
         let mut st = state();
         st.context_menu = None;
-        if mx < 0.0 || mx > w || my < map_y || my > map_y + map_h {
+        if mx < 0.0 || mx > w || my < map_y || my > map_y + map_h || zoom_slider_hit([mx, my], h) {
             *canceled = true;
             return;
         }
@@ -214,7 +445,7 @@ pub fn on_screen_press(
             *canceled = true;
             return;
         };
-        let zoom = ZOOM_BLOCKS[st.zoom_idx.min(ZOOM_BLOCKS.len() - 1)];
+        let zoom = clamp_view_blocks(st.view_blocks);
         let (view_w, view_h) = fullmap_view(zoom, w, map_h);
         let scale_x = (w / view_w).max(0.0001);
         let scale_y = (map_h / view_h).max(0.0001);
@@ -241,6 +472,29 @@ pub fn on_screen_press(
 
     if button == 0 {
         let mut st = state();
+        if zoom_slider_hit([mx, my], h) {
+            st.view_blocks = zoom_slider_view(my, map_y, map_h);
+            st.slider_dragging = true;
+            st.drag_suppressed = true;
+            st.context_menu = None;
+            *canceled = true;
+            return;
+        }
+        let (passive_btn, hostile_btn) = mob_toggle_rects(game, w);
+        if point_in_rect([mx, my], passive_btn) {
+            st.show_passive_mobs = !st.show_passive_mobs;
+            st.context_menu = None;
+            st.drag_suppressed = true;
+            *canceled = true;
+            return;
+        }
+        if point_in_rect([mx, my], hostile_btn) {
+            st.show_hostile_mobs = !st.show_hostile_mobs;
+            st.context_menu = None;
+            st.drag_suppressed = true;
+            *canceled = true;
+            return;
+        }
         if let Some(menu) = st.context_menu {
             let inside = mx >= menu.button_x
                 && mx <= menu.button_x + menu.button_w
@@ -249,12 +503,34 @@ pub fn on_screen_press(
             st.context_menu = None;
             if inside {
                 if let Some(player) = game.native_player() {
+                    let surface_y = surface_y_at(
+                        game,
+                        menu.world_x.floor() as i32,
+                        menu.world_z.floor() as i32,
+                    );
                     st.marks.push(MapMark {
                         x: menu.world_x,
                         z: menu.world_z,
+                        surface_y,
                         dimension: player.dimension,
                     });
                 }
+                st.drag_suppressed = true;
+                *canceled = true;
+                return;
+            }
+        }
+        if st.settings_panel_open {
+            let panel = marks_panel_rect(0.0, FULLMAP_TOP, w, map_h);
+            if point_in_rect([mx, my], panel) {
+                let passive_input = settings_input_rect(panel[0], panel[1], panel[2], 0);
+                let hostile_input = settings_input_rect(panel[0], panel[1], panel[2], 1);
+                if point_in_rect([mx, my], passive_input) {
+                    st.settings_focus_hostile = false;
+                } else if point_in_rect([mx, my], hostile_input) {
+                    st.settings_focus_hostile = true;
+                }
+                st.context_menu = None;
                 st.drag_suppressed = true;
                 *canceled = true;
                 return;
@@ -275,13 +551,18 @@ pub fn on_screen_press(
                         .collect();
                     let max_rows = marks_max_rows(panel[3]);
                     let mut find_idx: Option<usize> = None;
+                    let mut teleport_idx: Option<usize> = None;
                     let mut delete_idx: Option<usize> = None;
                     for row in 0..matching.len().min(max_rows) {
                         let row_y = marks_row_y(panel[1], row);
-                        let (find_rect, delete_rect) =
+                        let (find_rect, teleport_rect, delete_rect) =
                             marks_row_button_rects(game, panel[0], panel[2], row_y);
                         if point_in_rect([mx, my], find_rect) {
                             find_idx = Some(matching[row]);
+                            break;
+                        }
+                        if point_in_rect([mx, my], teleport_rect) {
+                            teleport_idx = Some(matching[row]);
                             break;
                         }
                         if point_in_rect([mx, my], delete_rect) {
@@ -295,6 +576,18 @@ pub fn on_screen_press(
                         st.context_menu = None;
                         st.pan_x = mark.x - player.x;
                         st.pan_z = mark.z - player.z;
+                    } else if let Some(idx) = teleport_idx {
+                        if game.allow_commands() {
+                            let mark = st.marks[idx];
+                            let surface_y = mark.surface_y.or_else(|| {
+                                surface_y_at(game, mark.x.floor() as i32, mark.z.floor() as i32)
+                            });
+                            let y = surface_y.unwrap_or(player.y);
+                            let command = format!("/tp @s {:.2} {:.2} {:.2}", mark.x, y, mark.z);
+                            // `native_send_chat` требует `&mut self`, а press-хук даёт только `&Game`;
+                            // команда отправится из `on_tick`, где доступен `&mut Game`.
+                            st.pending_chat = Some(command);
+                        }
                     } else if let Some(idx) = delete_idx {
                         st.marks.remove(idx);
                     }
@@ -302,9 +595,24 @@ pub fn on_screen_press(
                 return;
             }
         }
-        let btn = marks_button_rect(game, w, h);
+        let settings_btn = settings_button_rect(h);
+        if point_in_rect([mx, my], settings_btn) {
+            st.settings_panel_open = !st.settings_panel_open;
+            if st.settings_panel_open {
+                st.marks_panel_open = false;
+                st.settings_focus_hostile = false;
+            }
+            st.context_menu = None;
+            st.drag_suppressed = true;
+            *canceled = true;
+            return;
+        }
+        let btn = marks_button_rect(h);
         if mx >= btn[0] && mx <= btn[0] + btn[2] && my >= btn[1] && my <= btn[1] + btn[3] {
             st.marks_panel_open = !st.marks_panel_open;
+            if st.marks_panel_open {
+                st.settings_panel_open = false;
+            }
             st.drag_suppressed = true;
             *canceled = true;
         }
@@ -317,11 +625,13 @@ pub fn on_screen_release(game: &crate::game::Game<'_>, button: i32) {
     }
     let mut st = state();
     st.drag_suppressed = false;
+    st.slider_dragging = false;
 }
 
 pub fn on_screen_drag(
     game: &crate::game::Game<'_>,
     rect: [f32; 4],
+    mouse: [f32; 2],
     button: i32,
     delta: [f32; 2],
     canceled: &mut bool,
@@ -329,19 +639,25 @@ pub fn on_screen_drag(
     if game.native_mod_screen() != Some(MOD_ID) || button != 0 {
         return;
     }
-    let (dx, dy) = (delta[0], delta[1]);
-    if dx == 0.0 && dy == 0.0 {
-        return;
-    }
     let map_w = rect[2].max(1.0);
     let map_h = (rect[3] - FULLMAP_TOP - FULLMAP_BOTTOM).max(1.0);
     let mut st = state();
+    if st.slider_dragging {
+        st.view_blocks = zoom_slider_view(mouse[1], FULLMAP_TOP, map_h);
+        st.context_menu = None;
+        *canceled = true;
+        return;
+    }
     if st.drag_suppressed {
         *canceled = true;
         return;
     }
+    let (dx, dy) = (delta[0], delta[1]);
+    if dx == 0.0 && dy == 0.0 {
+        return;
+    }
     st.context_menu = None;
-    let zoom = ZOOM_BLOCKS[st.zoom_idx.min(ZOOM_BLOCKS.len() - 1)];
+    let zoom = clamp_view_blocks(st.view_blocks);
     let (view_w, _) = fullmap_view(zoom, map_w, map_h);
     let scale = (map_w / view_w).max(0.0001);
     st.pan_x -= dx as f64 / scale as f64;
@@ -349,10 +665,7 @@ pub fn on_screen_drag(
     *canceled = true;
 }
 
-pub fn on_screen_render_post(
-    game: &crate::game::Game<'_>,
-    batch: &mut HudBatch,
-) {
+pub fn on_screen_render_post(game: &crate::game::Game<'_>, batch: &mut HudBatch) {
     if game.native_mod_screen() != Some(MOD_ID) {
         return;
     }
@@ -360,11 +673,7 @@ pub fn on_screen_render_post(
     draw_full_map(game, batch, &st);
 }
 
-pub fn on_gui_layer_post(
-    game: &mut crate::game::Game<'_>,
-    layer: &str,
-    batch: &mut HudBatch,
-) {
+pub fn on_gui_layer_post(game: &mut crate::game::Game<'_>, layer: &str, batch: &mut HudBatch) {
     if !game.native_playing() || layer != "minecraft:hotbar" {
         return;
     }
@@ -375,6 +684,244 @@ pub fn on_gui_layer_post(
     draw_hud_map(game, batch, &st);
 }
 
+fn surface_y_at(game: &crate::game::Game<'_>, bx: i32, bz: i32) -> Option<f64> {
+    let chunk = [bx >> 4, bz >> 4];
+    let chunks = game.native_client_chunks(chunk, chunk).ok()?;
+    if !chunks.loaded([bx, bz]) {
+        return None;
+    }
+    let height = chunks.height();
+    let min_y = height.start;
+    let max_y = height.end - 1;
+    if min_y > max_y {
+        return None;
+    }
+    let air = chunks.block([bx, height.end, bz]);
+    let top = (chunks.section_top([bx, bz]) - 1).clamp(min_y, max_y);
+    let mut fallback = None;
+    let mut wy = top;
+    while wy >= min_y {
+        let block = chunks.block([bx, wy, bz]);
+        if block != air {
+            if fallback.is_none() {
+                fallback = Some(wy);
+            }
+            if let Some((id, _)) = game.native_block_map_color(block) {
+                if id != 0 {
+                    return Some((wy + 1) as f64);
+                }
+            }
+        }
+        wy -= 1;
+    }
+    fallback.map(|y| (y + 1) as f64)
+}
+
+fn push_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_i32(out: &mut Vec<u8>, value: i32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn read_u32(bytes: &[u8], pos: &mut usize) -> Option<u32> {
+    let end = pos.checked_add(4)?;
+    let slice = bytes.get(*pos..end)?;
+    let value = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+    *pos = end;
+    Some(value)
+}
+
+fn read_i32(bytes: &[u8], pos: &mut usize) -> Option<i32> {
+    read_u32(bytes, pos).map(|value| value as i32)
+}
+
+fn read_i16(bytes: &[u8], pos: &mut usize) -> Option<i16> {
+    let end = pos.checked_add(2)?;
+    let slice = bytes.get(*pos..end)?;
+    let value = i16::from_le_bytes([slice[0], slice[1]]);
+    *pos = end;
+    Some(value)
+}
+
+fn save_map_cache(path: &Path, dimensions: &HashMap<String, HashMap<[i32; 2], ChunkTile>>) -> bool {
+    let total_chunks: usize = dimensions.values().map(HashMap::len).sum();
+    let mut out =
+        Vec::with_capacity(16 + total_chunks * (8 + CHUNK_PIXELS * 6) + dimensions.len() * 16);
+    out.extend_from_slice(MAP_FILE_MAGIC);
+    push_u32(&mut out, dimensions.len() as u32);
+    for (dimension, chunks) in dimensions {
+        let name = dimension.as_bytes();
+        push_u32(&mut out, name.len() as u32);
+        out.extend_from_slice(name);
+        push_u32(&mut out, chunks.len() as u32);
+        for (key, tile) in chunks {
+            push_i32(&mut out, key[0]);
+            push_i32(&mut out, key[1]);
+            for &color in &tile.colors {
+                push_u32(&mut out, color);
+            }
+            for &height in &tile.heights {
+                out.extend_from_slice(&height.to_le_bytes());
+            }
+        }
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    fs::write(path, &out).is_ok()
+}
+
+fn load_map_cache(path: &Path) -> HashMap<String, HashMap<[i32; 2], ChunkTile>> {
+    let Ok(bytes) = fs::read(path) else {
+        return HashMap::new();
+    };
+    parse_map_cache(&bytes).unwrap_or_default()
+}
+
+fn parse_map_cache(bytes: &[u8]) -> Option<HashMap<String, HashMap<[i32; 2], ChunkTile>>> {
+    if bytes.len() < 12 || &bytes[0..8] != MAP_FILE_MAGIC {
+        return None;
+    }
+    let mut pos = 8usize;
+    let dim_count = read_u32(bytes, &mut pos)?;
+    if dim_count > 1024 {
+        return None;
+    }
+    let mut dimensions = HashMap::new();
+    for _ in 0..dim_count {
+        let name_len = read_u32(bytes, &mut pos)? as usize;
+        if name_len > 1024 {
+            return None;
+        }
+        let name_end = pos.checked_add(name_len)?;
+        let name_bytes = bytes.get(pos..name_end)?;
+        let name = String::from_utf8_lossy(name_bytes).into_owned();
+        pos = name_end;
+        let chunk_count = read_u32(bytes, &mut pos)?;
+        if chunk_count > 2_000_000 {
+            return None;
+        }
+        let mut chunks = HashMap::new();
+        for _ in 0..chunk_count {
+            let cx = read_i32(bytes, &mut pos)?;
+            let cz = read_i32(bytes, &mut pos)?;
+            let tile_end = pos.checked_add(CHUNK_PIXELS * 6)?;
+            if tile_end > bytes.len() {
+                return None;
+            }
+            let mut tile = ChunkTile::empty();
+            for color in &mut tile.colors {
+                *color = read_u32(bytes, &mut pos)?;
+            }
+            for height in &mut tile.heights {
+                *height = read_i16(bytes, &mut pos)?;
+            }
+            chunks.insert([cx, cz], tile);
+        }
+        dimensions.insert(name, chunks);
+    }
+    Some(dimensions)
+}
+
+fn sample_loaded_chunks(
+    game: &crate::game::Game<'_>,
+    st: &mut MinimapState,
+    center_x: i32,
+    center_z: i32,
+    dimension: &str,
+) -> bool {
+    let from = [
+        (center_x - SAMPLE_RADIUS) >> 4,
+        (center_z - SAMPLE_RADIUS) >> 4,
+    ];
+    let to = [
+        (center_x + SAMPLE_RADIUS) >> 4,
+        (center_z + SAMPLE_RADIUS) >> 4,
+    ];
+    let Ok(chunks) = game.native_client_chunks(from, to) else {
+        return false;
+    };
+    let biomes = game.native_client_biomes();
+    let height = chunks.height();
+    let min_y = height.start;
+    let max_y = height.end - 1;
+    if min_y > max_y {
+        return false;
+    }
+    let air = chunks.block([center_x, height.end, center_z]);
+    let mut changed = false;
+    let dim_chunks = st.tiles.entry(dimension.to_string()).or_default();
+    for cz in from[1]..=to[1] {
+        for cx in from[0]..=to[0] {
+            let base_x = cx << 4;
+            let base_z = cz << 4;
+            if !chunks.loaded([base_x, base_z]) {
+                continue;
+            }
+            let mut tile = ChunkTile::empty();
+            for lz in 0..16 {
+                let wz = base_z + lz as i32;
+                for lx in 0..16 {
+                    let wx = base_x + lx as i32;
+                    if !chunks.loaded([wx, wz]) {
+                        continue;
+                    }
+                    let top = (chunks.section_top([wx, wz]) - 1).clamp(min_y, max_y);
+                    let mut chosen: Option<(i32, u32)> = None;
+                    let mut wy = top;
+                    while wy >= min_y {
+                        let block = chunks.block([wx, wy, wz]);
+                        if block != air {
+                            if let Some((id, base)) = game.native_block_map_color(block) {
+                                if id != 0 {
+                                    let rgb = if matches!(id, 1 | 7 | 12) {
+                                        let tint = chunks.biome([wx, wy, wz]).and_then(|biome| {
+                                            biomes
+                                                .as_ref()
+                                                .map(|table| (biome, table.colors(biome, [wx, wz])))
+                                        });
+                                        match (id, tint) {
+                                            (1, Some((_, colors))) => colors.grass,
+                                            (7, Some((_, colors))) => colors.foliage,
+                                            (12, Some((_, colors))) => colors.water,
+                                            _ => base,
+                                        }
+                                    } else {
+                                        base
+                                    };
+                                    chosen = Some((wy, rgb));
+                                    break;
+                                }
+                            }
+                        }
+                        wy -= 1;
+                    }
+                    if let Some((wy, rgb)) = chosen {
+                        let idx = lz * 16 + lx;
+                        tile.colors[idx] = 0xFF00_0000 | (rgb & 0x00FF_FFFF);
+                        tile.heights[idx] = wy.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                    }
+                }
+            }
+            let same = dim_chunks.get(&[cx, cz]).map_or(false, |old| *old == tile);
+            if !same {
+                dim_chunks.insert([cx, cz], tile);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        st.tiles_revision = st.tiles_revision.wrapping_add(1);
+        st.cache_dirty = true;
+    }
+    changed
+}
+
 fn ensure_map(game: &crate::game::Game<'_>, st: &mut MinimapState) {
     let Some(player) = game.native_player() else {
         return;
@@ -382,21 +929,46 @@ fn ensure_map(game: &crate::game::Game<'_>, st: &mut MinimapState) {
     let px = player.x.floor() as i32;
     let pz = player.z.floor() as i32;
     let now = Instant::now();
+    let sample_due = match st.last_sample {
+        None => true,
+        Some(last) => {
+            now.duration_since(last) >= MAP_REBUILD_INTERVAL
+                || (st.last_sample_pos.0 - px).abs() > MAP_REBUILD_DISTANCE
+                || (st.last_sample_pos.1 - pz).abs() > MAP_REBUILD_DISTANCE
+        }
+    };
+    if sample_due {
+        sample_loaded_chunks(game, st, px, pz, player.dimension);
+        st.last_sample = Some(now);
+        st.last_sample_pos = (px, pz);
+    }
+    let (target_x_f, target_z_f) = if game.native_mod_screen() == Some(MOD_ID) {
+        (player.x + st.pan_x, player.z + st.pan_z)
+    } else {
+        (player.x, player.z)
+    };
+    let target_x = target_x_f.floor() as i32;
+    let target_z = target_z_f.floor() as i32;
     let need = match &st.map {
         Some(map) => {
             map.dimension.as_str() != player.dimension
-                || (map.center_x - px).abs() > MAP_REBUILD_DISTANCE
-                || (map.center_z - pz).abs() > MAP_REBUILD_DISTANCE
-                || now.duration_since(map.built_at) >= MAP_REBUILD_INTERVAL
+                || map.tiles_revision != st.tiles_revision
+                || (map.center_x - target_x).abs() > MAP_RECENTER_DISTANCE
+                || (map.center_z - target_z).abs() > MAP_RECENTER_DISTANCE
         }
         None => true,
     };
     if !need {
         return;
     }
-    if let Some(map) = build_map(game, px, pz, player.dimension) {
-        st.map = Some(map);
-    }
+    let map = build_map(
+        target_x,
+        target_z,
+        player.dimension,
+        st.tiles.get(player.dimension),
+        st.tiles_revision,
+    );
+    st.map = Some(map);
 }
 
 fn ensure_uploaded(game: &mut crate::game::Game<'_>, st: &mut MinimapState) {
@@ -413,119 +985,100 @@ fn ensure_uploaded(game: &mut crate::game::Game<'_>, st: &mut MinimapState) {
 }
 
 fn build_map(
-    game: &crate::game::Game<'_>,
     center_x: i32,
     center_z: i32,
     dimension: &str,
-) -> Option<MapImage> {
+    chunks: Option<&HashMap<[i32; 2], ChunkTile>>,
+    tiles_revision: u64,
+) -> MapImage {
     let half = (MAP_PIXELS / 2) as i32;
     let origin_x = center_x - half;
     let origin_z = center_z - half;
-    let from = [origin_x >> 4, origin_z >> 4];
-    let to = [
-        (origin_x + MAP_PIXELS as i32 - 1) >> 4,
-        (origin_z + MAP_PIXELS as i32 - 1) >> 4,
-    ];
-    let chunks = match game.native_client_chunks(from, to) {
-        Ok(chunks) => chunks,
-        Err(_) => return None,
-    };
-    let biomes = game.native_client_biomes();
-    let height = chunks.height();
-    let min_y = height.start;
-    let max_y = height.end - 1;
-    if min_y > max_y {
-        return None;
-    }
-    let air = chunks.block([origin_x, height.end, origin_z]);
     let count = MAP_PIXELS * MAP_PIXELS;
     let mut pixels = vec![0u8; count * 4];
     for pixel in pixels.chunks_exact_mut(4) {
         pixel.copy_from_slice(&UNLOADED_RGBA);
     }
-    let mut heights = vec![i32::MIN; count];
-
-    for pz in 0..MAP_PIXELS {
-        let wz = origin_z + pz as i32;
-        for px in 0..MAP_PIXELS {
-            let wx = origin_x + px as i32;
-            if !chunks.loaded([wx, wz]) {
-                continue;
-            }
-            let top = (chunks.section_top([wx, wz]) - 1).clamp(min_y, max_y);
-            let mut chosen: Option<(i32, u32)> = None;
-            let mut wy = top;
-            while wy >= min_y {
-                let block = chunks.block([wx, wy, wz]);
-                if block != air {
-                    if let Some((id, base)) = game.native_block_map_color(block) {
-                        if id != 0 {
-                            let rgb = if matches!(id, 1 | 7 | 12) {
-                                let tint = chunks.biome([wx, wy, wz]).and_then(|biome| {
-                                    biomes
-                                        .as_ref()
-                                        .map(|table| (biome, table.colors(biome, [wx, wz])))
-                                });
-                                match (id, tint) {
-                                    (1, Some((_, colors))) => colors.grass,
-                                    (7, Some((_, colors))) => colors.foliage,
-                                    (12, Some((_, colors))) => colors.water,
-                                    _ => base,
-                                }
-                            } else {
-                                base
-                            };
-                            chosen = Some((wy, rgb));
-                            break;
+    if let Some(chunks) = chunks {
+        let cx0 = origin_x.div_euclid(16);
+        let cx1 = (origin_x + MAP_PIXELS as i32 - 1).div_euclid(16);
+        let cz0 = origin_z.div_euclid(16);
+        let cz1 = (origin_z + MAP_PIXELS as i32 - 1).div_euclid(16);
+        for cz in cz0..=cz1 {
+            for cx in cx0..=cx1 {
+                let Some(tile) = chunks.get(&[cx, cz]) else {
+                    continue;
+                };
+                let east = chunks.get(&[cx + 1, cz]);
+                let south = chunks.get(&[cx, cz + 1]);
+                let base_x = cx << 4;
+                let base_z = cz << 4;
+                for lz in 0..16usize {
+                    let pz = base_z + lz as i32 - origin_z;
+                    if pz < 0 || pz >= MAP_PIXELS as i32 {
+                        continue;
+                    }
+                    for lx in 0..16usize {
+                        let idx = lz * 16 + lx;
+                        let color = tile.colors[idx];
+                        if color == 0 {
+                            continue;
                         }
+                        let px = base_x + lx as i32 - origin_x;
+                        if px < 0 || px >= MAP_PIXELS as i32 {
+                            continue;
+                        }
+                        let h = tile.heights[idx] as i32;
+                        let right = if lx + 1 < 16 {
+                            let other = idx + 1;
+                            if tile.colors[other] != 0 {
+                                tile.heights[other] as i32
+                            } else {
+                                h
+                            }
+                        } else if let Some(east) = east {
+                            let other = lz * 16;
+                            if east.colors[other] != 0 {
+                                east.heights[other] as i32
+                            } else {
+                                h
+                            }
+                        } else {
+                            h
+                        };
+                        let down = if lz + 1 < 16 {
+                            let other = idx + 16;
+                            if tile.colors[other] != 0 {
+                                tile.heights[other] as i32
+                            } else {
+                                h
+                            }
+                        } else if let Some(south) = south {
+                            let other = lx;
+                            if south.colors[other] != 0 {
+                                south.heights[other] as i32
+                            } else {
+                                h
+                            }
+                        } else {
+                            h
+                        };
+                        let diff = (h - right) + (h - down);
+                        let factor = (1.0_f32 + diff as f32 * 0.03).clamp(0.78, 1.22);
+                        let r = ((color >> 16) & 0xFF) as f32;
+                        let g = ((color >> 8) & 0xFF) as f32;
+                        let b = (color & 0xFF) as f32;
+                        let o = (pz as usize * MAP_PIXELS + px as usize) * 4;
+                        pixels[o] = (r * factor).round().clamp(0.0, 255.0) as u8;
+                        pixels[o + 1] = (g * factor).round().clamp(0.0, 255.0) as u8;
+                        pixels[o + 2] = (b * factor).round().clamp(0.0, 255.0) as u8;
+                        pixels[o + 3] = 0xFF;
                     }
                 }
-                wy -= 1;
-            }
-            if let Some((wy, rgb)) = chosen {
-                let idx = pz * MAP_PIXELS + px;
-                heights[idx] = wy;
-                let o = idx * 4;
-                pixels[o] = ((rgb >> 16) & 0xFF) as u8;
-                pixels[o + 1] = ((rgb >> 8) & 0xFF) as u8;
-                pixels[o + 2] = (rgb & 0xFF) as u8;
-                pixels[o + 3] = 0xFF;
             }
         }
     }
-
-    for pz in 0..MAP_PIXELS {
-        for px in 0..MAP_PIXELS {
-            let idx = pz * MAP_PIXELS + px;
-            let h = heights[idx];
-            if h == i32::MIN {
-                continue;
-            }
-            let right = if px + 1 < MAP_PIXELS {
-                let value = heights[idx + 1];
-                if value == i32::MIN { h } else { value }
-            } else {
-                h
-            };
-            let down = if pz + 1 < MAP_PIXELS {
-                let value = heights[idx + MAP_PIXELS];
-                if value == i32::MIN { h } else { value }
-            } else {
-                h
-            };
-            let diff = (h - right) + (h - down);
-            let factor = (1.0_f32 + diff as f32 * 0.03).clamp(0.78, 1.22);
-            let o = idx * 4;
-            if pixels[o + 3] == 0 {
-                continue;
-            }
-            pixels[o] = ((pixels[o] as f32) * factor).round().clamp(0.0, 255.0) as u8;
-            pixels[o + 1] = ((pixels[o + 1] as f32) * factor).round().clamp(0.0, 255.0) as u8;
-            pixels[o + 2] = ((pixels[o + 2] as f32) * factor).round().clamp(0.0, 255.0) as u8;
-        }
-    }
-
-    Some(MapImage {
+    MapImage {
         origin_x,
         origin_z,
         center_x,
@@ -533,8 +1086,217 @@ fn build_map(
         dimension: dimension.to_string(),
         pixels,
         version: NEXT_VERSION.fetch_add(1, Ordering::Relaxed),
-        built_at: Instant::now(),
-    })
+        tiles_revision,
+    }
+}
+
+fn draw_gui_sprite(
+    game: &crate::game::Game<'_>,
+    batch: &mut HudBatch,
+    sprite: &str,
+    dst: [f32; 4],
+) -> bool {
+    let Some([w, h]) = game.native_sprite_size(sprite) else {
+        return false;
+    };
+    game.native_sprite(batch, sprite, [0.0, 0.0, w, h], dst)
+}
+
+fn batch_tint(argb: u32) -> u32 {
+    let [a, r, g, b] = argb.to_be_bytes();
+    u32::from_le_bytes([r, g, b, a])
+}
+
+fn draw_gui_sprite_rotated(
+    game: &crate::game::Game<'_>,
+    batch: &mut HudBatch,
+    sprite: &str,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    yaw: f32,
+    tint: u32,
+) -> bool {
+    let Some(s) = game.gui.atlas.sprites.get(sprite).copied() else {
+        return false;
+    };
+    let rad = (yaw as f64).to_radians();
+    let dir_x = -rad.sin() as f32;
+    let dir_y = rad.cos() as f32;
+    // The pointer texture points up (north). Rotate it so its tip points
+    // along the entity's facing `(dir_x, dir_y)` in map coordinates.
+    let sin_t = dir_x;
+    let cos_t = -dir_y;
+    let h = size * 0.5;
+    let corner = |lx: f32, ly: f32| -> [f32; 2] {
+        [cx + lx * cos_t - ly * sin_t, cy + lx * sin_t + ly * cos_t]
+    };
+    batch.quad(
+        [corner(-h, -h), corner(h, -h), corner(h, h), corner(-h, h)],
+        [[s.u0, s.v0], [s.u1, s.v0], [s.u1, s.v1], [s.u0, s.v1]],
+        tint,
+    );
+    true
+}
+
+fn draw_disc(
+    game: &crate::game::Game<'_>,
+    batch: &mut HudBatch,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    color: u32,
+) {
+    if radius <= 0.0 {
+        return;
+    }
+    let rows = (radius * 2.0).round().max(4.0) as i32;
+    let row_h = radius * 2.0 / rows as f32;
+    for row in 0..rows {
+        let y = cy - radius + row as f32 * row_h;
+        let dy = (y + row_h * 0.5 - cy) / radius;
+        let half = (1.0 - dy * dy).max(0.0).sqrt() * radius;
+        if half > 0.15 {
+            game.native_fill(batch, [cx - half, y, half * 2.0, row_h + 0.2], color);
+        }
+    }
+}
+
+fn draw_mob_pointer(
+    game: &crate::game::Game<'_>,
+    batch: &mut HudBatch,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    yaw: f32,
+    color: u32,
+) {
+    let size = (radius * 3.5).max(6.0);
+    if !draw_gui_sprite_rotated(
+        game,
+        batch,
+        SPRITE_POINTER,
+        cx,
+        cy,
+        size,
+        yaw,
+        batch_tint(color),
+    ) {
+        draw_disc(game, batch, cx, cy, radius + 1.2, MOB_OUTLINE_COLOR);
+        draw_disc(game, batch, cx, cy, radius, color);
+    }
+}
+
+fn draw_map_mobs(
+    game: &crate::game::Game<'_>,
+    batch: &mut HudBatch,
+    st: &MinimapState,
+    map_x: f32,
+    map_y: f32,
+    map_w: f32,
+    map_h: f32,
+    world_left: f64,
+    world_top: f64,
+    scale_x: f32,
+    scale_y: f32,
+    radius: f32,
+) {
+    if !st.show_passive_mobs && !st.show_hostile_mobs {
+        return;
+    }
+    let passive_limit = st.passive_mob_limit.min(MAX_MOB_LIMIT);
+    let hostile_limit = st.hostile_mob_limit.min(MAX_MOB_LIMIT);
+    let center_x = world_left + (map_w * 0.5) as f64 / scale_x.max(0.0001) as f64;
+    let center_z = world_top + (map_h * 0.5) as f64 / scale_y.max(0.0001) as f64;
+    let mut passive_mobs: Vec<(f32, f32, f32, f32)> = Vec::new();
+    let mut hostile_mobs: Vec<(f32, f32, f32, f32)> = Vec::new();
+    for mob in game.mobs.iter() {
+        if mob.removed {
+            continue;
+        }
+        let hostile = mob.hostile();
+        if hostile {
+            if !st.show_hostile_mobs || hostile_limit == 0 {
+                continue;
+            }
+        } else if !st.show_passive_mobs || passive_limit == 0 {
+            continue;
+        }
+        let mx = map_x + ((mob.position.x - world_left) as f32) * scale_x;
+        let my = map_y + ((mob.position.z - world_top) as f32) * scale_y;
+        if mx < map_x || mx > map_x + map_w || my < map_y || my > map_y + map_h {
+            continue;
+        }
+        let yaw = if mob.yaw.is_finite() { mob.yaw } else { 0.0 };
+        let dx = mob.position.x - center_x;
+        let dz = mob.position.z - center_z;
+        let dist2 = dx * dx + dz * dz;
+        if hostile {
+            hostile_mobs.push((dist2 as f32, mx, my, yaw));
+        } else {
+            passive_mobs.push((dist2 as f32, mx, my, yaw));
+        }
+    }
+    passive_mobs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, mx, my, yaw) in passive_mobs.into_iter().take(passive_limit) {
+        draw_mob_pointer(game, batch, mx, my, radius, yaw, MOB_PASSIVE_COLOR);
+    }
+    hostile_mobs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, mx, my, yaw) in hostile_mobs.into_iter().take(hostile_limit) {
+        draw_mob_pointer(game, batch, mx, my, radius, yaw, MOB_HOSTILE_COLOR);
+    }
+}
+
+fn mob_toggle_rects(game: &crate::game::Game<'_>, w: f32) -> ([f32; 4], [f32; 4]) {
+    let title_w = game.native_text_width("Карта мира");
+    let size = ICON_BUTTON_SIZE;
+    let gap = 6.0;
+    let total = size * 2.0 + gap;
+    let y = (FULLMAP_TOP - size) * 0.5;
+    let x = (12.0 + title_w + 16.0).min((w - total - 12.0).max(12.0));
+    ([x, y, size, size], [x + size + gap, y, size, size])
+}
+
+fn draw_mob_toggle(
+    game: &crate::game::Game<'_>,
+    batch: &mut HudBatch,
+    rect: [f32; 4],
+    sprite: &str,
+    active: bool,
+    accent: u32,
+    cursor: [f32; 2],
+) {
+    let hovered = point_in_rect(cursor, rect);
+    let border = if active {
+        accent
+    } else if hovered {
+        0xFF718096
+    } else {
+        0xFF3E4A57
+    };
+    game.native_fill(
+        batch,
+        [rect[0] - 1.0, rect[1] - 1.0, rect[2] + 2.0, rect[3] + 2.0],
+        border,
+    );
+    game.native_fill(batch, rect, 0xFF1A212A);
+    if !draw_gui_sprite(game, batch, sprite, rect) {
+        let cx = rect[0] + rect[2] * 0.5;
+        let cy = rect[1] + rect[3] * 0.5;
+        draw_disc(
+            game,
+            batch,
+            cx,
+            cy,
+            rect[2] * 0.32,
+            if active { accent } else { 0xFF6B747E },
+        );
+    }
+    if !active {
+        game.native_fill(batch, rect, 0x99000000);
+    } else if hovered {
+        game.native_fill(batch, rect, 0x22FFFFFF);
+    }
 }
 
 fn draw_player_marker(
@@ -545,6 +1307,11 @@ fn draw_player_marker(
     yaw: f32,
     scale: f32,
 ) {
+    let size = 14.0 * scale;
+    let yaw = if yaw.is_finite() { yaw } else { 0.0 };
+    if draw_gui_sprite_rotated(game, batch, SPRITE_POINTER, x, y, size, yaw, u32::MAX) {
+        return;
+    }
     let rad = (yaw as f64).to_radians();
     let dir_x = -rad.sin() as f32;
     let dir_y = rad.cos() as f32;
@@ -582,13 +1349,12 @@ fn draw_player_marker(
     }
 }
 
-fn draw_map_mark(
-    game: &crate::game::Game<'_>,
-    batch: &mut HudBatch,
-    x: f32,
-    y: f32,
-    scale: f32,
-) {
+fn draw_map_mark(game: &crate::game::Game<'_>, batch: &mut HudBatch, x: f32, y: f32, scale: f32) {
+    let size = 12.0 * scale;
+    let dst = [x - size * 0.5, y - size * 0.5, size, size];
+    if draw_gui_sprite(game, batch, SPRITE_MARKER, dst) {
+        return;
+    }
     let r = 4.0 * scale;
     game.native_fill(
         batch,
@@ -644,22 +1410,120 @@ fn draw_chunk_grid(
     }
 }
 
+fn clamp_view_blocks(view: f32) -> f32 {
+    if view.is_finite() {
+        view.clamp(MIN_VIEW_BLOCKS, MAX_VIEW_BLOCKS)
+    } else {
+        DEFAULT_VIEW_BLOCKS
+    }
+}
+
+fn apply_zoom_steps(view: &mut f32, steps: f32) {
+    if !steps.is_finite() || steps == 0.0 {
+        return;
+    }
+    let factor = ZOOM_WHEEL_FACTOR.powf(-steps.clamp(-12.0, 12.0));
+    *view = clamp_view_blocks(*view * factor);
+}
+
+fn view_to_slider_frac(view: f32) -> f32 {
+    let view = clamp_view_blocks(view);
+    let log_min = MIN_VIEW_BLOCKS.ln();
+    let log_max = MAX_VIEW_BLOCKS.ln();
+    ((view.ln() - log_min) / (log_max - log_min)).clamp(0.0, 1.0)
+}
+
+fn slider_frac_to_view(frac: f32) -> f32 {
+    let t = if frac.is_finite() {
+        frac.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let log_min = MIN_VIEW_BLOCKS.ln();
+    let log_max = MAX_VIEW_BLOCKS.ln();
+    (log_min + t * (log_max - log_min)).exp()
+}
+
+fn zoom_slider_geometry(map_y: f32, map_h: f32) -> (f32, f32) {
+    let top = map_y + ZOOM_SLIDER_PAD;
+    let bottom = (map_y + map_h - ZOOM_SLIDER_PAD).max(top + 1.0);
+    (top, bottom)
+}
+
+fn zoom_slider_hit(mouse: [f32; 2], h: f32) -> bool {
+    let map_y = FULLMAP_TOP;
+    let map_h = (h - FULLMAP_TOP - FULLMAP_BOTTOM).max(1.0);
+    mouse[0] >= ZOOM_SLIDER_CX - 12.0
+        && mouse[0] <= ZOOM_SLIDER_CX + 12.0
+        && mouse[1] >= map_y + 4.0
+        && mouse[1] <= map_y + map_h - 4.0
+}
+
+fn zoom_slider_view(mouse_y: f32, map_y: f32, map_h: f32) -> f32 {
+    let (top, bottom) = zoom_slider_geometry(map_y, map_h);
+    let t = ((mouse_y - top) / (bottom - top).max(0.001)).clamp(0.0, 1.0);
+    slider_frac_to_view(t)
+}
+
+fn draw_zoom_slider(
+    game: &crate::game::Game<'_>,
+    batch: &mut HudBatch,
+    st: &MinimapState,
+    map_y: f32,
+    map_h: f32,
+) {
+    let (top, bottom) = zoom_slider_geometry(map_y, map_h);
+    let strip_top = map_y + 4.0;
+    let strip_h = (map_h - 8.0).max(16.0);
+    game.native_fill(
+        batch,
+        [ZOOM_SLIDER_CX - 12.0, strip_top, 24.0, strip_h],
+        0x66101820,
+    );
+    game.native_fill(
+        batch,
+        [ZOOM_SLIDER_CX - 2.0, top, 4.0, bottom - top],
+        0xCC3A4A5C,
+    );
+    let frac = view_to_slider_frac(st.view_blocks);
+    let knob_y = top + (bottom - top) * frac;
+    if knob_y > top {
+        game.native_fill(
+            batch,
+            [ZOOM_SLIDER_CX - 2.0, top, 4.0, knob_y - top],
+            0xFF5DA9E9,
+        );
+    }
+    draw_disc(game, batch, ZOOM_SLIDER_CX, knob_y, 7.5, 0xDD000000);
+    draw_disc(game, batch, ZOOM_SLIDER_CX, knob_y, 5.5, 0xFFE8EEF5);
+    game.native_text(
+        batch,
+        "+",
+        [ZOOM_SLIDER_CX - 3.0, map_y + 7.0],
+        0xFFB8C7D9,
+        true,
+    );
+    game.native_text(
+        batch,
+        "-",
+        [ZOOM_SLIDER_CX - 2.0, bottom + 8.0],
+        0xFFB8C7D9,
+        true,
+    );
+}
+
 fn fullmap_view(view: f32, map_w: f32, map_h: f32) -> (f32, f32) {
     let mut view_w = view;
     let mut view_h = view * (map_h / map_w.max(1.0));
-    if view_h > MAP_PIXELS as f32 {
-        let k = MAP_PIXELS as f32 / view_h;
+    if view_h > MAX_VIEW_BLOCKS {
+        let k = MAX_VIEW_BLOCKS / view_h;
         view_h *= k;
         view_w *= k;
     }
     (view_w, view_h)
 }
 
-fn draw_hud_map(
-    game: &crate::game::Game<'_>,
-    batch: &mut HudBatch,
-    st: &MinimapState,
-) {
+fn draw_hud_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &MinimapState) {
     let Some(map) = st.map.as_ref() else {
         return;
     };
@@ -712,6 +1576,20 @@ fn draw_hud_map(
     );
     let world_left_hud = map.origin_x as f64 + sx as f64;
     let world_top_hud = map.origin_z as f64 + sy as f64;
+    draw_map_mobs(
+        game,
+        batch,
+        st,
+        x,
+        y,
+        size,
+        size,
+        world_left_hud,
+        world_top_hud,
+        size / view,
+        size / view,
+        3.0,
+    );
     for mark in st
         .marks
         .iter()
@@ -739,17 +1617,33 @@ fn draw_hud_map(
     );
 }
 
-fn marks_button_rect(game: &crate::game::Game<'_>, w: f32, h: f32) -> [f32; 4] {
-    let tw = game.native_text_width(MARKS_BUTTON_LABEL);
-    let bw = (tw + 22.0).max(54.0);
-    let bh = 20.0;
-    let y = h - BOTTOM_BAR_HEIGHT + (BOTTOM_BAR_HEIGHT - bh) * 0.5;
-    [12.0, y, bw, bh]
+fn marks_button_rect(h: f32) -> [f32; 4] {
+    let y = h - BOTTOM_BAR_HEIGHT + (BOTTOM_BAR_HEIGHT - ICON_BUTTON_SIZE) * 0.5;
+    [12.0, y, ICON_BUTTON_SIZE, ICON_BUTTON_SIZE]
+}
+
+fn settings_button_rect(h: f32) -> [f32; 4] {
+    let marks = marks_button_rect(h);
+    [
+        marks[0] + marks[2] + 6.0,
+        marks[1],
+        ICON_BUTTON_SIZE,
+        ICON_BUTTON_SIZE,
+    ]
+}
+
+fn settings_input_rect(panel_x: f32, panel_y: f32, panel_w: f32, row: usize) -> [f32; 4] {
+    [
+        panel_x + panel_w - 86.0,
+        panel_y + 38.0 + row as f32 * 34.0,
+        72.0,
+        24.0,
+    ]
 }
 
 fn marks_panel_rect(map_x: f32, map_y: f32, map_w: f32, map_h: f32) -> [f32; 4] {
-    let panel_w = (map_w * 0.42)
-        .clamp(300.0, 440.0)
+    let panel_w = (map_w * 0.5)
+        .clamp(360.0, 520.0)
         .min((map_w - 24.0).max(160.0));
     let panel_h = (map_h * 0.62)
         .clamp(170.0, 320.0)
@@ -772,15 +1666,18 @@ fn marks_row_button_rects(
     panel_x: f32,
     panel_w: f32,
     row_y: f32,
-) -> ([f32; 4], [f32; 4]) {
+) -> ([f32; 4], [f32; 4], [f32; 4]) {
     let find_w = (game.native_text_width(MARK_FIND_LABEL) + 14.0).max(46.0);
+    let teleport_w = (game.native_text_width(MARK_TELEPORT_LABEL) + 14.0).max(62.0);
     let delete_w = (game.native_text_width(MARK_DELETE_LABEL) + 14.0).max(54.0);
     let button_h = 16.0;
     let button_y = row_y + (24.0 - button_h) * 0.5;
     let delete_x = panel_x + panel_w - 10.0 - delete_w;
-    let find_x = delete_x - 6.0 - find_w;
+    let teleport_x = delete_x - 5.0 - teleport_w;
+    let find_x = teleport_x - 5.0 - find_w;
     (
         [find_x, button_y, find_w, button_h],
+        [teleport_x, button_y, teleport_w, button_h],
         [delete_x, button_y, delete_w, button_h],
     )
 }
@@ -799,6 +1696,7 @@ fn draw_small_button(
     label: &str,
     cursor: [f32; 2],
     hover_color: u32,
+    enabled: bool,
 ) {
     let hovered = point_in_rect(cursor, rect);
     game.native_fill(
@@ -806,11 +1704,14 @@ fn draw_small_button(
         [rect[0] - 1.0, rect[1] - 1.0, rect[2] + 2.0, rect[3] + 2.0],
         0xCC000000,
     );
-    game.native_fill(
-        batch,
-        rect,
-        if hovered { hover_color } else { 0xFF303842 },
-    );
+    let fill = if !enabled {
+        if hovered { 0xFF3A3A3A } else { 0xFF2A2A2A }
+    } else if hovered {
+        hover_color
+    } else {
+        0xFF303842
+    };
+    game.native_fill(batch, rect, fill);
     let tw = game.native_text_width(label);
     game.native_text(
         batch,
@@ -819,7 +1720,7 @@ fn draw_small_button(
             rect[0] + (rect[2] - tw) * 0.5,
             rect[1] + (rect[3] - 8.0) * 0.5,
         ],
-        0xFFFFFFFF,
+        if enabled { 0xFFFFFFFF } else { 0xFF8C8C8C },
         false,
     );
 }
@@ -843,16 +1744,8 @@ fn draw_marks_panel(
         [px + 1.0, py + 1.0, panel_w - 2.0, panel_h - 2.0],
         0xB0000000,
     );
-    game.native_fill(
-        batch,
-        [px + 1.0, py + 1.0, panel_w - 2.0, 24.0],
-        0xCC1B2838,
-    );
-    game.native_fill(
-        batch,
-        [px + 1.0, py + 25.0, panel_w - 2.0, 1.0],
-        0xCC3A4A5C,
-    );
+    game.native_fill(batch, [px + 1.0, py + 1.0, panel_w - 2.0, 24.0], 0xCC1B2838);
+    game.native_fill(batch, [px + 1.0, py + 25.0, panel_w - 2.0, 1.0], 0xCC3A4A5C);
 
     game.native_text(
         batch,
@@ -900,19 +1793,17 @@ fn draw_marks_panel(
     }
 
     let cursor = game.native_cursor();
+    let cheats_enabled = game.allow_commands();
+    let mut disabled_tooltip: Option<[f32; 4]> = None;
     for (i, mark) in marks.iter().take(max_rows).enumerate() {
         let row_y = marks_row_y(py, i);
         if i % 2 == 1 {
-            game.native_fill(
-                batch,
-                [px + 6.0, row_y, panel_w - 12.0, 22.0],
-                0x18FFFFFF,
-            );
+            game.native_fill(batch, [px + 6.0, row_y, panel_w - 12.0, 22.0], 0x18FFFFFF);
         }
         draw_map_mark(game, batch, px + 18.0, row_y + 12.0, 0.65);
         let label = format!("{}, {}", mark.x.round() as i64, mark.z.round() as i64);
         game.native_text(batch, &label, [px + 32.0, row_y + 8.0], 0xFFE8EEF5, false);
-        let (find_rect, delete_rect) =
+        let (find_rect, teleport_rect, delete_rect) =
             marks_row_button_rects(game, px, panel_w, row_y);
         draw_small_button(
             game,
@@ -921,7 +1812,20 @@ fn draw_marks_panel(
             MARK_FIND_LABEL,
             cursor,
             0xFF2D5A8C,
+            true,
         );
+        draw_small_button(
+            game,
+            batch,
+            teleport_rect,
+            MARK_TELEPORT_LABEL,
+            cursor,
+            0xFF2D6A4A,
+            cheats_enabled,
+        );
+        if !cheats_enabled && point_in_rect(cursor, teleport_rect) {
+            disabled_tooltip = Some(teleport_rect);
+        }
         draw_small_button(
             game,
             batch,
@@ -929,6 +1833,34 @@ fn draw_marks_panel(
             MARK_DELETE_LABEL,
             cursor,
             0xFF8C2D2D,
+            true,
+        );
+    }
+    if let Some(anchor) = disabled_tooltip {
+        let tw = game.native_text_width(CHEATS_DISABLED_TOOLTIP);
+        let tip_w = tw + 12.0;
+        let tip_h = 18.0;
+        let tx = (anchor[0] + (anchor[2] - tip_w) * 0.5)
+            .max(px + 4.0)
+            .min(px + panel_w - tip_w - 4.0);
+        let ty = if anchor[1] - tip_h - 5.0 >= py + 28.0 {
+            anchor[1] - tip_h - 5.0
+        } else {
+            anchor[1] + anchor[3] + 5.0
+        };
+        game.native_fill(batch, [tx + 2.0, ty + 2.0, tip_w, tip_h], 0x66000000);
+        game.native_fill(
+            batch,
+            [tx - 1.0, ty - 1.0, tip_w + 2.0, tip_h + 2.0],
+            0xFF8FA3B8,
+        );
+        game.native_fill(batch, [tx, ty, tip_w, tip_h], 0xF01A1F26);
+        game.native_text(
+            batch,
+            CHEATS_DISABLED_TOOLTIP,
+            [tx + 6.0, ty + (tip_h - 8.0) * 0.5],
+            0xFFE8EEF5,
+            false,
         );
     }
     if marks.len() > max_rows {
@@ -943,11 +1875,114 @@ fn draw_marks_panel(
     }
 }
 
-fn draw_full_map(
+fn draw_settings_panel(
     game: &crate::game::Game<'_>,
     batch: &mut HudBatch,
     st: &MinimapState,
+    map_x: f32,
+    map_y: f32,
+    map_w: f32,
+    map_h: f32,
 ) {
+    let [px, py, panel_w, panel_h] = marks_panel_rect(map_x, map_y, map_w, map_h);
+
+    game.native_fill(batch, [px + 4.0, py + 4.0, panel_w, panel_h], 0x66000000);
+    game.native_fill(batch, [px, py, panel_w, panel_h], 0xB88FA3B8);
+    game.native_fill(
+        batch,
+        [px + 1.0, py + 1.0, panel_w - 2.0, panel_h - 2.0],
+        0xB0000000,
+    );
+    game.native_fill(batch, [px + 1.0, py + 1.0, panel_w - 2.0, 24.0], 0xCC1B2838);
+    game.native_fill(batch, [px + 1.0, py + 25.0, panel_w - 2.0, 1.0], 0xCC3A4A5C);
+
+    game.native_text(
+        batch,
+        SETTINGS_LABEL,
+        [px + 12.0, py + 9.0],
+        0xFFFFFFFF,
+        true,
+    );
+    let range = "0–64";
+    let range_w = game.native_text_width(range);
+    game.native_text(
+        batch,
+        range,
+        [px + panel_w - range_w - 12.0, py + 9.0],
+        0xFFB8C7D9,
+        false,
+    );
+
+    let cursor = game.native_cursor();
+    let rows: [(&str, &String, bool); 2] = [
+        (SETTINGS_PASSIVE_MOBS_LABEL, &st.passive_mob_input, false),
+        (SETTINGS_HOSTILE_MOBS_LABEL, &st.hostile_mob_input, true),
+    ];
+    for (row, (label, text, is_hostile)) in rows.into_iter().enumerate() {
+        let input = settings_input_rect(px, py, panel_w, row);
+        let focused = st.settings_focus_hostile == is_hostile;
+        let hovered = point_in_rect(cursor, input);
+        game.native_text(batch, label, [px + 14.0, input[1] + 8.0], 0xFFE8EEF5, false);
+        let border = if focused {
+            0xFF7FC4F5
+        } else if hovered {
+            0xFF5DA9E9
+        } else {
+            0xFF3E4A57
+        };
+        game.native_fill(
+            batch,
+            [
+                input[0] - 1.0,
+                input[1] - 1.0,
+                input[2] + 2.0,
+                input[3] + 2.0,
+            ],
+            border,
+        );
+        game.native_fill(batch, input, 0xFF0E1720);
+        let text_w = game.native_text_width(text);
+        game.native_text(
+            batch,
+            text,
+            [
+                input[0] + (input[2] - text_w) * 0.5,
+                input[1] + (input[3] - 8.0) * 0.5,
+            ],
+            0xFFFFFFFF,
+            false,
+        );
+        if focused {
+            game.native_fill(
+                batch,
+                [
+                    input[0] + (input[2] + text_w) * 0.5 + 2.0,
+                    input[1] + 6.0,
+                    1.0,
+                    input[3] - 12.0,
+                ],
+                0xFFE8EEF5,
+            );
+        }
+    }
+
+    game.native_text(
+        batch,
+        SETTINGS_HINT_1,
+        [px + 14.0, py + 112.0],
+        0xFFB0BEC5,
+        false,
+    );
+    game.native_text(
+        batch,
+        SETTINGS_HINT_2,
+        [px + 14.0, py + 130.0],
+        0xFFB0BEC5,
+        false,
+    );
+}
+
+fn draw_full_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &MinimapState) {
     let w = batch.width;
     let h = batch.height;
     game.native_fill(batch, [0.0, 0.0, w, h], 0xF2070C12);
@@ -984,15 +2019,42 @@ fn draw_full_map(
         true,
     );
 
+    let cursor = game.native_cursor();
+    let (passive_btn, hostile_btn) = mob_toggle_rects(game, w);
+    let mut tooltip: Option<(&str, [f32; 4])> = None;
+    if point_in_rect(cursor, passive_btn) {
+        tooltip = Some((MOB_PASSIVE_LABEL, passive_btn));
+    } else if point_in_rect(cursor, hostile_btn) {
+        tooltip = Some((MOB_HOSTILE_LABEL, hostile_btn));
+    }
+    draw_mob_toggle(
+        game,
+        batch,
+        passive_btn,
+        SPRITE_PASSIVE_MOBS,
+        st.show_passive_mobs,
+        MOB_PASSIVE_COLOR,
+        cursor,
+    );
+    draw_mob_toggle(
+        game,
+        batch,
+        hostile_btn,
+        SPRITE_HOSTILE_MOBS,
+        st.show_hostile_mobs,
+        MOB_HOSTILE_COLOR,
+        cursor,
+    );
+
     let map_x = 0.0_f32;
     let map_y = 32.0_f32;
     let map_w = w;
     let map_h = (h - 32.0 - 28.0).max(1.0);
     game.native_fill(batch, [map_x, map_y, map_w, map_h], UNLOADED_ARGB);
 
-    let zoom_idx = st.zoom_idx.min(ZOOM_BLOCKS.len() - 1);
-    let view = ZOOM_BLOCKS[zoom_idx];
+    let view = clamp_view_blocks(st.view_blocks);
     let (view_w, view_h) = fullmap_view(view, map_w, map_h);
+    let pointer_factor = (POINTER_REFERENCE_VIEW / view).sqrt().clamp(0.28, 1.0);
 
     if let Some(map) = st.map.as_ref() {
         // Масштаб одинаков по обеим осям: по ширине показываем `view` блоков
@@ -1035,6 +2097,20 @@ fn draw_full_map(
             view_h,
             0x70E6F2FF,
         );
+        draw_map_mobs(
+            game,
+            batch,
+            st,
+            map_x,
+            map_y,
+            map_w,
+            map_h,
+            world_left,
+            world_top,
+            scale_x,
+            scale_y,
+            4.2 * pointer_factor,
+        );
         for mark in st
             .marks
             .iter()
@@ -1046,21 +2122,25 @@ fn draw_full_map(
                 draw_map_mark(game, batch, mx, my, 1.1);
             }
         }
-        let marker_x = (map_x + ((player.x - world_left) as f32) * scale_x)
-            .clamp(map_x, map_x + map_w);
-        let marker_y = (map_y + ((player.z - world_top) as f32) * scale_y)
-            .clamp(map_y, map_y + map_h);
-        draw_player_marker(game, batch, marker_x, marker_y, player.yaw, 1.4);
+        let marker_x =
+            (map_x + ((player.x - world_left) as f32) * scale_x).clamp(map_x, map_x + map_w);
+        let marker_y =
+            (map_y + ((player.z - world_top) as f32) * scale_y).clamp(map_y, map_y + map_h);
+        draw_player_marker(
+            game,
+            batch,
+            marker_x,
+            marker_y,
+            player.yaw,
+            1.4 * pointer_factor,
+        );
     } else {
         let text = "Карта загружается...";
         let tw = game.native_text_width(text);
         game.native_text(
             batch,
             text,
-            [
-                map_x + (map_w - tw) * 0.5,
-                map_y + (map_h - 6.0) * 0.5,
-            ],
+            [map_x + (map_w - tw) * 0.5, map_y + (map_h - 6.0) * 0.5],
             0xFFB8C7D9,
             true,
         );
@@ -1078,25 +2158,26 @@ fn draw_full_map(
             player.dimension,
         );
     }
+    if st.settings_panel_open {
+        draw_settings_panel(game, batch, st, map_x, map_y, map_w, map_h);
+    }
+
+    draw_zoom_slider(game, batch, st, map_y, map_h);
 
     game.native_text(batch, "N", [map_x + 5.0, map_y + 5.0], 0xFFFFFFFF, true);
 
-    let marks_btn = marks_button_rect(game, w, h);
-    let cursor = game.native_cursor();
-    let btn_hovered = cursor[0] >= marks_btn[0]
-        && cursor[0] <= marks_btn[0] + marks_btn[2]
-        && cursor[1] >= marks_btn[1]
-        && cursor[1] <= marks_btn[1] + marks_btn[3];
-    game.native_fill(
-        batch,
-        [
-            marks_btn[0] + 2.0,
-            marks_btn[1] + 2.0,
-            marks_btn[2],
-            marks_btn[3],
-        ],
-        0x88000000,
-    );
+    let marks_btn = marks_button_rect(h);
+    let btn_hovered = point_in_rect(cursor, marks_btn);
+    if btn_hovered {
+        tooltip = Some((MARKS_BUTTON_LABEL, marks_btn));
+    }
+    let marks_border = if st.marks_panel_open {
+        0xFF5DA9E9
+    } else if btn_hovered {
+        0xFF718096
+    } else {
+        0xFF3E4A57
+    };
     game.native_fill(
         batch,
         [
@@ -1105,51 +2186,74 @@ fn draw_full_map(
             marks_btn[2] + 2.0,
             marks_btn[3] + 2.0,
         ],
-        0xFF000000,
+        marks_border,
     );
-    game.native_fill(
-        batch,
-        marks_btn,
-        if st.marks_panel_open {
-            0xFF3A6EA5
-        } else if btn_hovered {
-            0xFF2D5A8C
-        } else {
-            0xFF262626
-        },
-    );
-    game.native_fill(
-        batch,
-        [
-            marks_btn[0] + 1.0,
-            marks_btn[1] + 1.0,
-            marks_btn[2] - 2.0,
-            1.0,
-        ],
-        0x33FFFFFF,
-    );
-    let btn_text_w = game.native_text_width(MARKS_BUTTON_LABEL);
-    game.native_text(
-        batch,
-        MARKS_BUTTON_LABEL,
-        [
-            marks_btn[0] + (marks_btn[2] - btn_text_w) * 0.5,
-            marks_btn[1] + (marks_btn[3] - 8.0) * 0.5,
-        ],
-        0xFFFFFFFF,
-        false,
-    );
+    game.native_fill(batch, marks_btn, 0xFF1A212A);
+    if !draw_gui_sprite(game, batch, SPRITE_MARKS_BUTTON, marks_btn) {
+        draw_map_mark(
+            game,
+            batch,
+            marks_btn[0] + marks_btn[2] * 0.5,
+            marks_btn[1] + marks_btn[3] * 0.5,
+            0.9,
+        );
+    }
+    if btn_hovered {
+        game.native_fill(batch, marks_btn, 0x22FFFFFF);
+    }
 
-    let footer = format!(
-        "Масштаб: {} блоков   |   Перетаскивание мышью: двигать карту   |   Колесо: зум   |   M / Esc: закрыть",
-        view_w.round() as i32
+    let settings_btn = settings_button_rect(h);
+    let settings_hovered = point_in_rect(cursor, settings_btn);
+    if settings_hovered {
+        tooltip = Some((SETTINGS_LABEL, settings_btn));
+    }
+    let settings_border = if st.settings_panel_open {
+        0xFF5DA9E9
+    } else if settings_hovered {
+        0xFF718096
+    } else {
+        0xFF3E4A57
+    };
+    game.native_fill(
+        batch,
+        [
+            settings_btn[0] - 1.0,
+            settings_btn[1] - 1.0,
+            settings_btn[2] + 2.0,
+            settings_btn[3] + 2.0,
+        ],
+        settings_border,
     );
-    let footer_width = game.native_text_width(&footer);
+    game.native_fill(batch, settings_btn, 0xFF1A212A);
+    if !draw_gui_sprite(game, batch, SPRITE_SETTINGS, settings_btn) {
+        draw_disc(
+            game,
+            batch,
+            settings_btn[0] + settings_btn[2] * 0.5,
+            settings_btn[1] + settings_btn[3] * 0.5,
+            7.0,
+            0xFFB8C7D9,
+        );
+        draw_disc(
+            game,
+            batch,
+            settings_btn[0] + settings_btn[2] * 0.5,
+            settings_btn[1] + settings_btn[3] * 0.5,
+            3.0,
+            0xFF1A212A,
+        );
+    }
+    if settings_hovered {
+        game.native_fill(batch, settings_btn, 0x22FFFFFF);
+    }
+
+    let footer = "Перетаскивание мышью: двигать карту   |   Колесо: зум   |   M / Esc: закрыть";
+    let footer_width = game.native_text_width(footer);
     game.native_text(
         batch,
-        &footer,
+        footer,
         [
-            (w - footer_width - 12.0).max(marks_btn[0] + marks_btn[2] + 8.0),
+            (w - footer_width - 12.0).max(settings_btn[0] + settings_btn[2] + 8.0),
             h - 18.0,
         ],
         0xFFB0BEC5,
@@ -1205,4 +2309,42 @@ fn draw_full_map(
             false,
         );
     }
+
+    if let Some((label, anchor)) = tooltip {
+        draw_tooltip(game, batch, anchor, label, w);
+    }
+}
+
+fn draw_tooltip(
+    game: &crate::game::Game<'_>,
+    batch: &mut HudBatch,
+    anchor: [f32; 4],
+    text: &str,
+    screen_w: f32,
+) {
+    let tw = game.native_text_width(text);
+    let tip_w = tw + 12.0;
+    let tip_h = 18.0;
+    let tx = (anchor[0] + (anchor[2] - tip_w) * 0.5)
+        .max(4.0)
+        .min((screen_w - tip_w - 4.0).max(4.0));
+    let ty = if anchor[1] - tip_h - 5.0 >= 2.0 {
+        anchor[1] - tip_h - 5.0
+    } else {
+        anchor[1] + anchor[3] + 4.0
+    };
+    game.native_fill(batch, [tx + 2.0, ty + 2.0, tip_w, tip_h], 0x66000000);
+    game.native_fill(
+        batch,
+        [tx - 1.0, ty - 1.0, tip_w + 2.0, tip_h + 2.0],
+        0xFF8FA3B8,
+    );
+    game.native_fill(batch, [tx, ty, tip_w, tip_h], 0xF01A1F26);
+    game.native_text(
+        batch,
+        text,
+        [tx + 6.0, ty + (tip_h - 8.0) * 0.5],
+        0xFFE8EEF5,
+        false,
+    );
 }
