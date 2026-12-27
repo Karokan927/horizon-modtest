@@ -27,6 +27,7 @@ const MARKS_FILE_MAGIC: &[u8; 8] = b"RCPMRK01";
 const MAX_SAVED_MARKS: u32 = 100_000;
 const SETTINGS_FILE_KEY: &str = "minimap.cfg";
 const SETTINGS_SAVE_INTERVAL: Duration = Duration::from_millis(350);
+const CAVE_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 const CHUNK_PIXELS: usize = 16 * 16;
 const HUD_SIZE: f32 = 96.0;
 const MOD_ID: &str = "recipes";
@@ -38,6 +39,7 @@ const SPRITE_HOSTILE_MOBS: &str = "recipes:gui/minimap/hostile_mobs_button";
 const SPRITE_POINTER: &str = "recipes:gui/minimap/pointer";
 const SPRITE_SETTINGS: &str = "recipes:gui/minimap/settings";
 const SPRITE_CUSTOMIZE: &str = "recipes:gui/minimap/customize_btn";
+const SPRITE_CAVE_BUTTON: &str = "recipes:gui/minimap/cave_btn";
 const BUTTON_TINT_DEFAULT_HUE: f32 = 210.0;
 const BUTTON_TINT_MAX_SATURATION: f32 = 0.8;
 const ICON_BUTTON_SIZE: f32 = 24.0;
@@ -81,6 +83,8 @@ const MARK_NAME_MAX_CHARS: usize = 32;
 const CHEATS_DISABLED_TOOLTIP: &str = "Телепорт недоступен: нужны читы или права оператора";
 const MOB_PASSIVE_LABEL: &str = "Мирные";
 const MOB_HOSTILE_LABEL: &str = "Враждебные";
+const CAVE_MODE_LABEL: &str = "Пещеры";
+const CAVE_MODE_COLOR: u32 = 0xFF9C6BFF;
 const MOB_PASSIVE_COLOR: u32 = 0xFF2ECC40;
 const MOB_HOSTILE_COLOR: u32 = 0xFFE53935;
 const MOB_OUTLINE_COLOR: u32 = 0xDD000000;
@@ -192,6 +196,8 @@ struct MinimapState {
     hostile_mob_input: String,
     show_passive_mobs: bool,
     show_hostile_mobs: bool,
+    cave_mode_active: bool,
+    last_cave_check: Option<Instant>,
     pending_chat: Option<String>,
     pending_screen_close: bool,
     context_menu: Option<ContextMenu>,
@@ -243,6 +249,8 @@ impl Default for MinimapState {
             hostile_mob_input: DEFAULT_MOB_LIMIT.to_string(),
             show_passive_mobs: true,
             show_hostile_mobs: true,
+            cave_mode_active: false,
+            last_cave_check: None,
             pending_chat: None,
             pending_screen_close: false,
             context_menu: None,
@@ -428,6 +436,8 @@ fn reset_map_ui(st: &mut MinimapState) {
     st.tiles_changed = false;
     st.last_tile_flush = None;
     st.last_settings_save = None;
+    st.cave_mode_active = false;
+    st.last_cave_check = None;
 }
 
 fn clear_world_state(st: &mut MinimapState) {
@@ -596,6 +606,8 @@ pub fn on_key(game: &mut crate::game::Game<'_>, key: &str, pressed: bool) {
     ensure_uploaded(game, &mut st);
     if game.native_mod_screen_open(MOD_ID) {
         st.fullmap_open = true;
+        st.cave_mode_active = player_is_in_cave(game);
+        st.last_cave_check = Some(Instant::now());
         st.pan_x = 0.0;
         st.pan_z = 0.0;
         st.marks_panel_open = false;
@@ -798,6 +810,13 @@ pub fn on_tick(game: &mut crate::game::Game<'_>) {
     }
     flush_map_settings(game, &mut st);
     flush_marks(&mut st);
+    if st
+        .last_cave_check
+        .map_or(true, |last| last.elapsed() >= CAVE_CHECK_INTERVAL)
+    {
+        st.cave_mode_active = player_is_in_cave(game);
+        st.last_cave_check = Some(Instant::now());
+    }
     if game.native_mod_screen() != Some(MOD_ID) {
         st.context_menu = None;
         st.mark_draft = None;
@@ -947,7 +966,7 @@ pub fn on_screen_press(
             *canceled = true;
             return;
         }
-        let (passive_btn, hostile_btn) = mob_toggle_rects(game, w);
+        let (passive_btn, hostile_btn, cave_btn) = top_toggle_rects(game, w);
         if point_in_rect([mx, my], passive_btn) {
             st.show_passive_mobs = !st.show_passive_mobs;
             st.settings_dirty = true;
@@ -959,6 +978,14 @@ pub fn on_screen_press(
         if point_in_rect([mx, my], hostile_btn) {
             st.show_hostile_mobs = !st.show_hostile_mobs;
             st.settings_dirty = true;
+            st.context_menu = None;
+            st.drag_suppressed = true;
+            *canceled = true;
+            return;
+        }
+        if point_in_rect([mx, my], cave_btn) {
+            // Кнопка режима пещер пока без функционала; её состояние
+            // определяется положением игрока (пещера/поверхность).
             st.context_menu = None;
             st.drag_suppressed = true;
             *canceled = true;
@@ -1211,6 +1238,44 @@ pub fn on_gui_layer_post(game: &mut crate::game::Game<'_>, layer: &str, batch: &
     ensure_map(game, &mut st);
     ensure_uploaded(game, &mut st);
     draw_hud_map(game, batch, &st);
+}
+
+fn player_is_in_cave(game: &crate::game::Game<'_>) -> bool {
+    let Some(player) = game.native_player() else {
+        return false;
+    };
+    let px = player.x.floor() as i32;
+    let pz = player.z.floor() as i32;
+    let chunk = [px >> 4, pz >> 4];
+    let Ok(chunks) = game.native_client_chunks(chunk, chunk) else {
+        return false;
+    };
+    if !chunks.loaded([px, pz]) {
+        return false;
+    }
+    let height = chunks.height();
+    let min_y = height.start;
+    let max_y = height.end - 1;
+    if min_y > max_y {
+        return false;
+    }
+    let air = chunks.block([px, height.end, pz]);
+    let top = (chunks.section_top([px, pz]) - 1).clamp(min_y, max_y);
+    let mut wy = top;
+    while wy >= min_y {
+        let block = chunks.block([px, wy, pz]);
+        if block != air {
+            if let Some((id, _)) = game.native_block_map_color(block) {
+                // Foliage/plants (id 7) are not a cave roof over the player.
+                if id != 0 && id != 7 {
+                    let surface_y = (wy + 1) as f64;
+                    return player.y + 3.0 < surface_y;
+                }
+            }
+        }
+        wy -= 1;
+    }
+    false
 }
 
 fn surface_y_at(game: &crate::game::Game<'_>, bx: i32, bz: i32) -> Option<f64> {
@@ -2130,14 +2195,18 @@ fn draw_map_mobs(
     }
 }
 
-fn mob_toggle_rects(game: &crate::game::Game<'_>, w: f32) -> ([f32; 4], [f32; 4]) {
+fn top_toggle_rects(game: &crate::game::Game<'_>, w: f32) -> ([f32; 4], [f32; 4], [f32; 4]) {
     let title_w = game.native_text_width("Карта мира");
     let size = ICON_BUTTON_SIZE;
     let gap = 6.0;
-    let total = size * 2.0 + gap;
+    let total = size * 3.0 + gap * 2.0;
     let y = (FULLMAP_TOP - size) * 0.5;
     let x = (12.0 + title_w + 16.0).min((w - total - 12.0).max(12.0));
-    ([x, y, size, size], [x + size + gap, y, size, size])
+    (
+        [x, y, size, size],
+        [x + size + gap, y, size, size],
+        [x + (size + gap) * 2.0, y, size, size],
+    )
 }
 
 fn draw_mob_toggle(
@@ -3524,12 +3593,14 @@ fn draw_full_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minima
 
     let cursor = game.native_cursor();
     let tint = button_tint(st);
-    let (passive_btn, hostile_btn) = mob_toggle_rects(game, w);
+    let (passive_btn, hostile_btn, cave_btn) = top_toggle_rects(game, w);
     let mut tooltip: Option<(&str, [f32; 4])> = None;
     if point_in_rect(cursor, passive_btn) {
         tooltip = Some((MOB_PASSIVE_LABEL, passive_btn));
     } else if point_in_rect(cursor, hostile_btn) {
         tooltip = Some((MOB_HOSTILE_LABEL, hostile_btn));
+    } else if point_in_rect(cursor, cave_btn) {
+        tooltip = Some((CAVE_MODE_LABEL, cave_btn));
     }
     draw_mob_toggle(
         game,
@@ -3548,6 +3619,16 @@ fn draw_full_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minima
         SPRITE_HOSTILE_MOBS,
         st.show_hostile_mobs,
         MOB_HOSTILE_COLOR,
+        cursor,
+        tint,
+    );
+    draw_mob_toggle(
+        game,
+        batch,
+        cave_btn,
+        SPRITE_CAVE_BUTTON,
+        st.cave_mode_active,
+        CAVE_MODE_COLOR,
         cursor,
         tint,
     );
