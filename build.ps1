@@ -342,6 +342,28 @@ bindings = [
 ]
 
 [[injection]]
+id = "minimap_char"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::Game<'_>::native_screen_char_typed_pre"
+helper = "hook_minimap_char.rs"
+bindings = [
+  { name = "game", ty = "&crate::game::Game<'_>", value = "self" },
+  { name = "c", ty = "char", value = "c" },
+  { name = "canceled", ty = "&mut bool", value = "canceled" },
+]
+
+[[injection]]
+id = "minimap_key_pre"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::Game<'_>::native_screen_key_pressed_pre"
+helper = "hook_minimap_key_pre.rs"
+bindings = [
+  { name = "game", ty = "&crate::game::Game<'_>", value = "self" },
+  { name = "key", ty = "&str", value = "key" },
+  { name = "canceled", ty = "&mut bool", value = "canceled" },
+]
+
+[[injection]]
 id = "minimap_wheel"
 kind = "HEAD"
 target = "horizon_client::game::native_hooks::Game<'_>::native_wheel"
@@ -573,6 +595,28 @@ fn call_minimap_key(
 }
 '@
 [System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_minimap_key.rs"), $hookMinimapKey)
+
+$hookMinimapChar = @'
+fn call_minimap_char(
+    game: &crate::game::Game<'_>,
+    c: char,
+    canceled: &mut bool,
+) {
+    crate::game::minimap_logic::on_char(game, c, canceled);
+}
+'@
+[System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_minimap_char.rs"), $hookMinimapChar)
+
+$hookMinimapKeyPre = @'
+fn call_minimap_key_pre(
+    game: &crate::game::Game<'_>,
+    key: &str,
+    canceled: &mut bool,
+) {
+    crate::game::minimap_logic::on_screen_key_pre(game, key, canceled);
+}
+'@
+[System.IO.File]::WriteAllText((Join-Path $mixinDir "hook_minimap_key_pre.rs"), $hookMinimapKeyPre)
 
 $hookMinimapWheel = @'
 fn call_minimap_wheel(

@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAP_PIXELS: usize = 1024;
 const MIN_VIEW_BLOCKS: f32 = 32.0;
@@ -57,6 +57,13 @@ const MINIMAP_SHAPE_SQUARE_LABEL: &str = "Квадратная";
 const MARK_FIND_LABEL: &str = "Найти";
 const MARK_TELEPORT_LABEL: &str = "Телепорт";
 const MARK_DELETE_LABEL: &str = "Удалить";
+const MARK_DIALOG_TITLE: &str = "Название метки";
+const MARK_DIALOG_PLACEHOLDER: &str = "Введите название...";
+const MARK_DIALOG_HINT: &str = "Enter — сохранить";
+const MARK_CONFIRM_LABEL: &str = "Создать";
+const MARK_CANCEL_LABEL: &str = "Отмена";
+const MARK_DEFAULT_NAME: &str = "Метка";
+const MARK_NAME_MAX_CHARS: usize = 32;
 const CHEATS_DISABLED_TOOLTIP: &str = "Телепорт недоступен: нужны читы или права оператора";
 const MOB_PASSIVE_LABEL: &str = "Мирные";
 const MOB_HOSTILE_LABEL: &str = "Враждебные";
@@ -80,12 +87,22 @@ enum MinimapShape {
     Square,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct MapMark {
     x: f64,
     z: f64,
     surface_y: Option<f64>,
     dimension: &'static str,
+    name: String,
+    color: u32,
+}
+
+struct MarkDraft {
+    x: f64,
+    z: f64,
+    surface_y: Option<f64>,
+    dimension: &'static str,
+    name: String,
 }
 
 #[derive(Clone, Copy)]
@@ -145,6 +162,7 @@ struct MinimapState {
     pan_x: f64,
     pan_z: f64,
     marks: Vec<MapMark>,
+    mark_draft: Option<MarkDraft>,
     marks_panel_open: bool,
     settings_panel_open: bool,
     settings_focus_hostile: bool,
@@ -186,6 +204,7 @@ impl Default for MinimapState {
             pan_x: 0.0,
             pan_z: 0.0,
             marks: Vec::new(),
+            mark_draft: None,
             marks_panel_open: false,
             settings_panel_open: false,
             settings_focus_hostile: false,
@@ -208,6 +227,7 @@ impl Default for MinimapState {
 
 static STATE: LazyLock<Mutex<MinimapState>> = LazyLock::new(|| Mutex::new(MinimapState::default()));
 static NEXT_VERSION: AtomicU64 = AtomicU64::new(1);
+static MARK_COLOR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn state() -> MutexGuard<'static, MinimapState> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -229,6 +249,7 @@ fn reset_map_ui(st: &mut MinimapState) {
     st.pan_x = 0.0;
     st.pan_z = 0.0;
     st.marks.clear();
+    st.mark_draft = None;
     st.marks_panel_open = false;
     st.settings_panel_open = false;
     st.settings_focus_hostile = false;
@@ -327,6 +348,7 @@ pub fn on_key(game: &mut crate::game::Game<'_>, key: &str, pressed: bool) {
         st.marks_panel_open = false;
         st.settings_panel_open = false;
         st.settings_focus_hostile = false;
+        st.mark_draft = None;
         st.context_menu = None;
         st.slider_dragging = false;
         return;
@@ -336,6 +358,15 @@ pub fn on_key(game: &mut crate::game::Game<'_>, key: &str, pressed: bool) {
             let mut st = state();
             if st.settings_panel_open {
                 edit_active_mob_limit_backspace(&mut st);
+            } else if st.mark_draft.is_some() {
+                edit_mark_draft_backspace(&mut st);
+            }
+            return;
+        }
+        if key == "key.keyboard.enter" || key == "key.keyboard.keypad.enter" {
+            let mut st = state();
+            if st.mark_draft.is_some() {
+                confirm_mark_draft(&mut st);
             }
             return;
         }
@@ -355,6 +386,7 @@ pub fn on_key(game: &mut crate::game::Game<'_>, key: &str, pressed: bool) {
         st.fullmap_open = false;
         st.settings_panel_open = false;
         st.settings_focus_hostile = false;
+        st.mark_draft = None;
         st.context_menu = None;
         st.slider_dragging = false;
         drop(st);
@@ -434,6 +466,95 @@ fn edit_active_mob_limit_backspace(st: &mut MinimapState) {
     }
 }
 
+fn edit_mark_draft_backspace(st: &mut MinimapState) {
+    if let Some(draft) = st.mark_draft.as_mut() {
+        draft.name.pop();
+    }
+}
+
+fn confirm_mark_draft(st: &mut MinimapState) {
+    let Some(draft) = st.mark_draft.take() else {
+        return;
+    };
+    let trimmed = draft.name.trim();
+    let name = if trimmed.is_empty() {
+        MARK_DEFAULT_NAME.to_string()
+    } else {
+        trimmed.chars().take(MARK_NAME_MAX_CHARS).collect()
+    };
+    let color = next_mark_color();
+    st.marks.push(MapMark {
+        x: draft.x,
+        z: draft.z,
+        surface_y: draft.surface_y,
+        dimension: draft.dimension,
+        name,
+        color,
+    });
+}
+
+fn next_mark_color() -> u32 {
+    // SplitMix64 over time + counter gives a fresh randomized hue per mark.
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let counter = MARK_COLOR_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut z = nanos
+        .wrapping_add(counter.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let hue = (z % 360) as f32;
+    hsv_to_rgb(hue, 0.74, 0.98) | 0xFF00_0000
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> u32 {
+    let c = v * s;
+    let hp = (h.rem_euclid(360.0)) / 60.0;
+    let x = c * (1.0 - (hp % 2.0 - 1.0).abs());
+    let (r, g, b) = match hp.floor() as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = v - c;
+    let to_u8 = |value: f32| ((value + m).clamp(0.0, 1.0) * 255.0).round() as u32;
+    (to_u8(r) << 16) | (to_u8(g) << 8) | to_u8(b)
+}
+
+pub fn on_char(game: &crate::game::Game<'_>, c: char, canceled: &mut bool) {
+    if game.native_mod_screen() != Some(MOD_ID) {
+        return;
+    }
+    let mut st = state();
+    if let Some(draft) = st.mark_draft.as_mut() {
+        // Let the name dialog own all printable input; control characters are
+        // handled as keys (Backspace/Enter) through `on_key`.
+        if !c.is_control() && draft.name.chars().count() < MARK_NAME_MAX_CHARS {
+            draft.name.push(c);
+        }
+        *canceled = true;
+    }
+}
+
+pub fn on_screen_key_pre(game: &crate::game::Game<'_>, key: &str, canceled: &mut bool) {
+    if key != "key.keyboard.escape" || game.native_mod_screen() != Some(MOD_ID) {
+        return;
+    }
+    let mut st = state();
+    if st.mark_draft.take().is_some() {
+        // Esc closes only the name dialog; keep the full map open.
+        st.context_menu = None;
+        st.drag_suppressed = false;
+        *canceled = true;
+    }
+}
+
 pub fn on_tick(game: &mut crate::game::Game<'_>) {
     // Server-side Game (singleplayer integrated server): UI state belongs to
     // the window's Game, so its tick must not clear the context menu or eat
@@ -447,6 +568,7 @@ pub fn on_tick(game: &mut crate::game::Game<'_>) {
     }
     if game.native_mod_screen() != Some(MOD_ID) {
         st.context_menu = None;
+        st.mark_draft = None;
         st.drag_suppressed = false;
         st.slider_dragging = false;
         return;
@@ -460,6 +582,10 @@ pub fn on_wheel(game: &mut crate::game::Game<'_>, steps: f32, claimed: &mut bool
         return;
     }
     let mut st = state();
+    if st.mark_draft.is_some() {
+        *claimed = true;
+        return;
+    }
     apply_zoom_steps(&mut st.view_blocks, steps);
     *claimed = true;
 }
@@ -473,6 +599,10 @@ pub fn on_screen_scroll(game: &crate::game::Game<'_>, scroll: [f64; 2], canceled
         return;
     }
     let mut st = state();
+    if st.mark_draft.is_some() {
+        *canceled = true;
+        return;
+    }
     apply_zoom_steps(&mut st.view_blocks, dy as f32);
     st.context_menu = None;
     *canceled = true;
@@ -498,6 +628,10 @@ pub fn on_screen_press(
     if button == 1 {
         let mut st = state();
         st.context_menu = None;
+        if st.mark_draft.is_some() {
+            *canceled = true;
+            return;
+        }
         if mx < 0.0 || mx > w || my < map_y || my > map_y + map_h || zoom_slider_hit([mx, my], h) {
             *canceled = true;
             return;
@@ -533,6 +667,19 @@ pub fn on_screen_press(
 
     if button == 0 {
         let mut st = state();
+        if st.mark_draft.is_some() {
+            let dialog = mark_dialog_rect(0.0, FULLMAP_TOP, w, map_h);
+            let (cancel_rect, confirm_rect) = mark_dialog_button_rects(dialog);
+            if point_in_rect([mx, my], confirm_rect) {
+                confirm_mark_draft(&mut st);
+            } else if point_in_rect([mx, my], cancel_rect) {
+                st.mark_draft = None;
+            }
+            st.context_menu = None;
+            st.drag_suppressed = true;
+            *canceled = true;
+            return;
+        }
         if zoom_slider_hit([mx, my], h) {
             st.view_blocks = zoom_slider_view(my, map_y, map_h);
             st.slider_dragging = true;
@@ -569,12 +716,16 @@ pub fn on_screen_press(
                         menu.world_x.floor() as i32,
                         menu.world_z.floor() as i32,
                     );
-                    st.marks.push(MapMark {
+                    st.mark_draft = Some(MarkDraft {
                         x: menu.world_x,
                         z: menu.world_z,
                         surface_y,
                         dimension: player.dimension,
+                        name: String::new(),
                     });
+                    st.marks_panel_open = false;
+                    st.settings_panel_open = false;
+                    st.settings_focus_hostile = false;
                 }
                 st.drag_suppressed = true;
                 *canceled = true;
@@ -650,14 +801,14 @@ pub fn on_screen_press(
                         }
                     }
                     if let Some(idx) = find_idx {
-                        let mark = st.marks[idx];
+                        let mark = st.marks[idx].clone();
                         st.marks_panel_open = false;
                         st.context_menu = None;
                         st.pan_x = mark.x - player.x;
                         st.pan_z = mark.z - player.z;
                     } else if let Some(idx) = teleport_idx {
                         if can_use_commands(game) {
-                            let mark = st.marks[idx];
+                            let mark = st.marks[idx].clone();
                             let surface_y = mark.surface_y.or_else(|| {
                                 surface_y_at(game, mark.x.floor() as i32, mark.z.floor() as i32)
                             });
@@ -721,6 +872,10 @@ pub fn on_screen_drag(
     let map_w = rect[2].max(1.0);
     let map_h = (rect[3] - FULLMAP_TOP - FULLMAP_BOTTOM).max(1.0);
     let mut st = state();
+    if st.mark_draft.is_some() {
+        *canceled = true;
+        return;
+    }
     if st.slider_dragging {
         st.view_blocks = zoom_slider_view(mouse[1], FULLMAP_TOP, map_h);
         st.context_menu = None;
@@ -1610,11 +1765,43 @@ fn draw_player_marker(
     }
 }
 
-fn draw_map_mark(game: &crate::game::Game<'_>, batch: &mut HudBatch, x: f32, y: f32, scale: f32) {
+fn draw_gui_sprite_tinted(
+    game: &crate::game::Game<'_>,
+    batch: &mut HudBatch,
+    sprite: &str,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    tint: u32,
+) -> bool {
+    let Some(s) = game.gui.atlas.sprites.get(sprite).copied() else {
+        return false;
+    };
+    let h = size * 0.5;
+    batch.quad(
+        [
+            [cx - h, cy - h],
+            [cx + h, cy - h],
+            [cx + h, cy + h],
+            [cx - h, cy + h],
+        ],
+        [[s.u0, s.v0], [s.u1, s.v0], [s.u1, s.v1], [s.u0, s.v1]],
+        tint,
+    );
+    true
+}
+
+fn draw_mark_icon(
+    game: &crate::game::Game<'_>,
+    batch: &mut HudBatch,
+    x: f32,
+    y: f32,
+    scale: f32,
+    color: u32,
+) -> f32 {
     let size = 12.0 * scale;
-    let dst = [x - size * 0.5, y - size * 0.5, size, size];
-    if draw_gui_sprite(game, batch, SPRITE_MARKER, dst) {
-        return;
+    if draw_gui_sprite_tinted(game, batch, SPRITE_MARKER, x, y, size, batch_tint(color)) {
+        return size;
     }
     let r = 4.0 * scale;
     game.native_fill(
@@ -1622,12 +1809,70 @@ fn draw_map_mark(game: &crate::game::Game<'_>, batch: &mut HudBatch, x: f32, y: 
         [x - r - 1.5, y - r - 1.5, (r + 1.5) * 2.0, (r + 1.5) * 2.0],
         0xCC000000,
     );
-    game.native_fill(batch, [x - r, y - r, r * 2.0, r * 2.0], 0xFFE53935);
+    game.native_fill(batch, [x - r, y - r, r * 2.0, r * 2.0], color);
     game.native_fill(
         batch,
         [x - r * 0.4, y - r * 0.4, r * 0.8, r * 0.8],
         0xFFFFFFFF,
     );
+    size
+}
+
+fn fit_text(game: &crate::game::Game<'_>, text: &str, max_w: f32) -> String {
+    if max_w <= 0.0 || text.is_empty() {
+        return String::new();
+    }
+    if game.native_text_width(text) <= max_w {
+        return text.to_string();
+    }
+    if game.native_text_width("…") > max_w {
+        return String::new();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        let mut candidate = out.clone();
+        candidate.push(ch);
+        candidate.push('…');
+        if game.native_text_width(&candidate) > max_w {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push('…');
+    out
+}
+
+fn draw_map_mark(
+    game: &crate::game::Game<'_>,
+    batch: &mut HudBatch,
+    x: f32,
+    y: f32,
+    scale: f32,
+    color: u32,
+    name: &str,
+    max_label_w: f32,
+    label_bounds: (f32, f32),
+) -> f32 {
+    let size = draw_mark_icon(game, batch, x, y, scale, color);
+    if name.is_empty() || max_label_w <= 0.0 {
+        return size;
+    }
+    let text = fit_text(game, name, max_label_w);
+    if text.is_empty() {
+        return size;
+    }
+    let tw = game.native_text_width(&text);
+    let (min_x, max_x) = label_bounds;
+    let mut tx = x - tw * 0.5;
+    if tx < min_x {
+        tx = min_x;
+    }
+    if tx + tw > max_x {
+        tx = (max_x - tw).max(min_x);
+    }
+    let ty = y - size * 0.5 - 11.0;
+    game.native_text(batch, &text, [tx, ty], color | 0xFF00_0000, true);
+    size
 }
 
 fn draw_chunk_grid(
@@ -1922,7 +2167,17 @@ fn draw_hud_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minimap
         let mx = x + ((mark.x - world_left_hud) as f32) * (size / view);
         let my = y + ((mark.z - world_top_hud) as f32) * (size / view);
         if point_in_map_shape(mx, my, x, y, size, size, circular) {
-            draw_map_mark(game, batch, mx, my, 0.7);
+            draw_map_mark(
+                game,
+                batch,
+                mx,
+                my,
+                0.7,
+                mark.color,
+                &mark.name,
+                size - 4.0,
+                (x + 2.0, x + size - 2.0),
+            );
         }
     }
     let marker_x = x + (pimg_x - sx).clamp(0.0, view) * (size / view);
@@ -2172,11 +2427,18 @@ fn draw_marks_panel(
         if i % 2 == 1 {
             game.native_fill(batch, [px + 6.0, row_y, panel_w - 12.0, 22.0], 0x18FFFFFF);
         }
-        draw_map_mark(game, batch, px + 18.0, row_y + 12.0, 0.65);
-        let label = format!("{}, {}", mark.x.round() as i64, mark.z.round() as i64);
-        game.native_text(batch, &label, [px + 32.0, row_y + 8.0], 0xFFE8EEF5, false);
+        draw_mark_icon(game, batch, px + 18.0, row_y + 12.0, 0.65, mark.color);
         let (find_rect, teleport_rect, delete_rect) =
             marks_row_button_rects(game, px, panel_w, row_y);
+        let label = format!(
+            "{}  ({}, {})",
+            mark.name,
+            mark.x.round() as i64,
+            mark.z.round() as i64
+        );
+        let label_w = (find_rect[0] - 6.0 - (px + 32.0)).max(0.0);
+        let label = fit_text(game, &label, label_w);
+        game.native_text(batch, &label, [px + 32.0, row_y + 8.0], 0xFFE8EEF5, false);
         draw_small_button(
             game,
             batch,
@@ -2447,6 +2709,148 @@ fn draw_settings_panel(
     }
 }
 
+fn mark_dialog_rect(map_x: f32, map_y: f32, map_w: f32, map_h: f32) -> [f32; 4] {
+    let panel_w = (map_w * 0.42)
+        .clamp(320.0, 440.0)
+        .min((map_w - 24.0).max(200.0));
+    let panel_h = 156.0_f32.min((map_h - 24.0).max(120.0));
+    let px = map_x + (map_w - panel_w) * 0.5;
+    let py = map_y + (map_h - panel_h) * 0.5;
+    [px, py, panel_w, panel_h]
+}
+
+fn mark_dialog_input_rect(dialog: [f32; 4]) -> [f32; 4] {
+    [dialog[0] + 18.0, dialog[1] + 54.0, dialog[2] - 36.0, 26.0]
+}
+
+fn mark_dialog_button_rects(dialog: [f32; 4]) -> ([f32; 4], [f32; 4]) {
+    let button_w = 96.0;
+    let button_h = 24.0;
+    let gap = 8.0;
+    let button_y = dialog[1] + dialog[3] - 36.0;
+    let confirm = [
+        dialog[0] + dialog[2] - 18.0 - button_w,
+        button_y,
+        button_w,
+        button_h,
+    ];
+    let cancel = [confirm[0] - gap - button_w, button_y, button_w, button_h];
+    (cancel, confirm)
+}
+
+fn draw_mark_dialog(
+    game: &crate::game::Game<'_>,
+    batch: &mut HudBatch,
+    st: &MinimapState,
+    map_x: f32,
+    map_y: f32,
+    map_w: f32,
+    map_h: f32,
+) {
+    let Some(draft) = st.mark_draft.as_ref() else {
+        return;
+    };
+    let [px, py, panel_w, panel_h] = mark_dialog_rect(map_x, map_y, map_w, map_h);
+    game.native_fill(batch, [0.0, 0.0, batch.width, batch.height], 0x88000000);
+    game.native_fill(batch, [px + 4.0, py + 4.0, panel_w, panel_h], 0x66000000);
+    game.native_fill(batch, [px, py, panel_w, panel_h], 0xB88FA3B8);
+    game.native_fill(
+        batch,
+        [px + 1.0, py + 1.0, panel_w - 2.0, panel_h - 2.0],
+        0xB0000000,
+    );
+    game.native_fill(batch, [px + 1.0, py + 1.0, panel_w - 2.0, 24.0], 0xCC1B2838);
+    game.native_fill(batch, [px + 1.0, py + 25.0, panel_w - 2.0, 1.0], 0xCC3A4A5C);
+    game.native_text(
+        batch,
+        MARK_DIALOG_TITLE,
+        [px + 12.0, py + 9.0],
+        0xFFFFFFFF,
+        true,
+    );
+
+    let input = mark_dialog_input_rect([px, py, panel_w, panel_h]);
+    game.native_fill(
+        batch,
+        [
+            input[0] - 1.0,
+            input[1] - 1.0,
+            input[2] + 2.0,
+            input[3] + 2.0,
+        ],
+        0xFF7FC4F5,
+    );
+    game.native_fill(batch, input, 0xFF0E1720);
+    let text_y = input[1] + (input[3] - 8.0) * 0.5;
+    if draft.name.is_empty() {
+        game.native_text(
+            batch,
+            MARK_DIALOG_PLACEHOLDER,
+            [input[0] + 8.0, text_y],
+            0xFF6F7D8C,
+            false,
+        );
+    } else {
+        game.native_text(
+            batch,
+            &draft.name,
+            [input[0] + 8.0, text_y],
+            0xFFFFFFFF,
+            false,
+        );
+    }
+    let text_w = if draft.name.is_empty() {
+        0.0
+    } else {
+        game.native_text_width(&draft.name)
+    };
+    let blink = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| (d.as_millis() / 500) % 2 == 0)
+        .unwrap_or(true);
+    if blink {
+        game.native_fill(
+            batch,
+            [
+                input[0] + 8.0 + text_w + 1.0,
+                input[1] + 6.0,
+                1.0,
+                input[3] - 12.0,
+            ],
+            0xFFE8EEF5,
+        );
+    }
+
+    game.native_text(
+        batch,
+        MARK_DIALOG_HINT,
+        [px + 18.0, py + 88.0],
+        0xFFB0BEC5,
+        false,
+    );
+
+    let cursor = game.native_cursor();
+    let (cancel_rect, confirm_rect) = mark_dialog_button_rects([px, py, panel_w, panel_h]);
+    draw_small_button(
+        game,
+        batch,
+        cancel_rect,
+        MARK_CANCEL_LABEL,
+        cursor,
+        0xFF8C2D2D,
+        true,
+    );
+    draw_small_button(
+        game,
+        batch,
+        confirm_rect,
+        MARK_CONFIRM_LABEL,
+        cursor,
+        0xFF2D6A4A,
+        true,
+    );
+}
+
 fn draw_full_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &MinimapState) {
     let w = batch.width;
     let h = batch.height;
@@ -2579,6 +2983,7 @@ fn draw_full_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minima
             false,
             1.0,
         );
+        let mark_scale = 1.1 * (DEFAULT_VIEW_BLOCKS / view.max(1.0)).sqrt().clamp(0.6, 1.8);
         for mark in st
             .marks
             .iter()
@@ -2587,7 +2992,17 @@ fn draw_full_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minima
             let mx = map_x + ((mark.x - world_left) as f32) * scale_x;
             let my = map_y + ((mark.z - world_top) as f32) * scale_y;
             if mx >= map_x && mx <= map_x + map_w && my >= map_y && my <= map_y + map_h {
-                draw_map_mark(game, batch, mx, my, 1.1);
+                draw_map_mark(
+                    game,
+                    batch,
+                    mx,
+                    my,
+                    mark_scale,
+                    mark.color,
+                    &mark.name,
+                    map_w - 8.0,
+                    (map_x + 4.0, map_x + map_w - 4.0),
+                );
             }
         }
         let marker_x =
@@ -2658,12 +3073,13 @@ fn draw_full_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minima
     );
     game.native_fill(batch, marks_btn, 0xFF1A212A);
     if !draw_gui_sprite(game, batch, SPRITE_MARKS_BUTTON, marks_btn) {
-        draw_map_mark(
+        draw_mark_icon(
             game,
             batch,
             marks_btn[0] + marks_btn[2] * 0.5,
             marks_btn[1] + marks_btn[3] * 0.5,
             0.9,
+            0xFFE53935,
         );
     }
     if btn_hovered {
@@ -2778,7 +3194,13 @@ fn draw_full_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minima
         );
     }
 
-    if let Some((label, anchor)) = tooltip {
+    if st.mark_draft.is_some() {
+        draw_mark_dialog(game, batch, st, map_x, map_y, map_w, map_h);
+    }
+
+    if st.mark_draft.is_none()
+        && let Some((label, anchor)) = tooltip
+    {
         draw_tooltip(game, batch, anchor, label, w);
     }
 }
