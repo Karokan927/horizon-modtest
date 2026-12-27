@@ -31,6 +31,7 @@ const SPRITE_POINTER: &str = "recipes:gui/minimap/pointer";
 const SPRITE_SETTINGS: &str = "recipes:gui/minimap/settings";
 const ICON_BUTTON_SIZE: f32 = 24.0;
 const MAX_MOB_LIMIT: usize = 64;
+const DEFAULT_MOB_LIMIT: usize = 10;
 const ZOOM_SLIDER_CX: f32 = 20.0;
 const ZOOM_SLIDER_PAD: f32 = 24.0;
 const UNLOADED_RGBA: [u8; 4] = [88, 92, 96, 255];
@@ -169,10 +170,10 @@ impl Default for MinimapState {
             marks_panel_open: false,
             settings_panel_open: false,
             settings_focus_hostile: false,
-            passive_mob_limit: MAX_MOB_LIMIT,
-            passive_mob_input: MAX_MOB_LIMIT.to_string(),
-            hostile_mob_limit: MAX_MOB_LIMIT,
-            hostile_mob_input: MAX_MOB_LIMIT.to_string(),
+            passive_mob_limit: DEFAULT_MOB_LIMIT,
+            passive_mob_input: DEFAULT_MOB_LIMIT.to_string(),
+            hostile_mob_limit: DEFAULT_MOB_LIMIT,
+            hostile_mob_input: DEFAULT_MOB_LIMIT.to_string(),
             show_passive_mobs: true,
             show_hostile_mobs: true,
             pending_chat: None,
@@ -1318,8 +1319,13 @@ fn draw_map_mobs(
     }
     let passive_limit = st.passive_mob_limit.min(MAX_MOB_LIMIT);
     let hostile_limit = st.hostile_mob_limit.min(MAX_MOB_LIMIT);
-    let center_x = world_left + (map_w * 0.5) as f64 / scale_x.max(0.0001) as f64;
-    let center_z = world_top + (map_h * 0.5) as f64 / scale_y.max(0.0001) as f64;
+    let Some(player) = game.native_player() else {
+        return;
+    };
+    // Limits pick the visible mobs nearest to the player, not to the map view
+    // center: panning the full map does not favor mobs near the screen center.
+    let center_x = player.x;
+    let center_z = player.z;
     let mut passive_mobs: Vec<(f32, f32, f32, f32)> = Vec::new();
     let mut hostile_mobs: Vec<(f32, f32, f32, f32)> = Vec::new();
     for mob in game.mobs.iter() {
