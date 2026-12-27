@@ -186,6 +186,7 @@ struct MinimapState {
     show_passive_mobs: bool,
     show_hostile_mobs: bool,
     pending_chat: Option<String>,
+    pending_screen_close: bool,
     context_menu: Option<ContextMenu>,
     drag_suppressed: bool,
     slider_dragging: bool,
@@ -232,6 +233,7 @@ impl Default for MinimapState {
             show_passive_mobs: true,
             show_hostile_mobs: true,
             pending_chat: None,
+            pending_screen_close: false,
             context_menu: None,
             drag_suppressed: false,
             slider_dragging: false,
@@ -273,6 +275,7 @@ fn reset_map_ui(st: &mut MinimapState) {
     st.customize_dragging = None;
     st.settings_focus_hostile = false;
     st.pending_chat = None;
+    st.pending_screen_close = false;
     st.context_menu = None;
     st.drag_suppressed = false;
     st.slider_dragging = false;
@@ -577,6 +580,22 @@ pub fn on_screen_key_pre(game: &crate::game::Game<'_>, key: &str, canceled: &mut
         st.context_menu = None;
         st.drag_suppressed = false;
         *canceled = true;
+        return;
+    }
+    if st.marks_panel_open
+        || st.settings_panel_open
+        || st.customize_panel_open
+        || st.context_menu.is_some()
+    {
+        // Esc closes the open map menu first; a second Esc closes the map.
+        st.marks_panel_open = false;
+        st.settings_panel_open = false;
+        st.customize_panel_open = false;
+        st.customize_dragging = None;
+        st.settings_focus_hostile = false;
+        st.context_menu = None;
+        st.drag_suppressed = false;
+        *canceled = true;
     }
 }
 
@@ -590,6 +609,21 @@ pub fn on_tick(game: &mut crate::game::Game<'_>) {
     let mut st = state();
     if let Some(command) = st.pending_chat.take() {
         let _ = game.native_send_chat(&command);
+    }
+    if st.pending_screen_close {
+        st.pending_screen_close = false;
+        st.fullmap_open = false;
+        st.marks_panel_open = false;
+        st.settings_panel_open = false;
+        st.customize_panel_open = false;
+        st.customize_dragging = None;
+        st.settings_focus_hostile = false;
+        st.mark_draft = None;
+        st.context_menu = None;
+        st.slider_dragging = false;
+        drop(st);
+        game.native_mod_screen_close(MOD_ID);
+        return;
     }
     if game.native_mod_screen() != Some(MOD_ID) {
         st.context_menu = None;
@@ -867,6 +901,8 @@ pub fn on_screen_press(
                             // `native_send_chat` требует `&mut self`, а press-хук даёт только `&Game`;
                             // команда отправится из `on_tick`, где доступен `&mut Game`.
                             st.pending_chat = Some(command);
+                            st.pending_screen_close = true;
+                            st.marks_panel_open = false;
                         }
                     } else if let Some(idx) = delete_idx {
                         st.marks.remove(idx);
@@ -1801,18 +1837,6 @@ fn draw_mob_toggle(
     tint: u32,
 ) {
     let hovered = point_in_rect(cursor, rect);
-    let border = if active {
-        accent
-    } else if hovered {
-        0xFF718096
-    } else {
-        0xFF3E4A57
-    };
-    game.native_fill(
-        batch,
-        [rect[0] - 1.0, rect[1] - 1.0, rect[2] + 2.0, rect[3] + 2.0],
-        apply_tint(border, tint),
-    );
     game.native_fill(batch, rect, apply_tint(0xFF1A212A, tint));
     if !draw_gui_sprite_tinted_rect(game, batch, sprite, rect, tint) {
         let cx = rect[0] + rect[2] * 0.5;
@@ -1917,14 +1941,20 @@ fn draw_mark_icon(
     scale: f32,
     color: u32,
 ) -> f32 {
-    let size = 12.0 * scale;
+    let size = (12.0 / 1.3) * scale;
     if draw_gui_sprite_tinted(game, batch, SPRITE_MARKER, x, y, size, batch_tint(color)) {
         return size;
     }
-    let r = 4.0 * scale;
+    let r = (4.0 / 1.3) * scale;
+    let outline = 1.5 / 1.3 * scale;
     game.native_fill(
         batch,
-        [x - r - 1.5, y - r - 1.5, (r + 1.5) * 2.0, (r + 1.5) * 2.0],
+        [
+            x - r - outline,
+            y - r - outline,
+            (r + outline) * 2.0,
+            (r + outline) * 2.0,
+        ],
         0xCC000000,
     );
     game.native_fill(batch, [x - r, y - r, r * 2.0, r * 2.0], color);
@@ -3354,23 +3384,6 @@ fn draw_full_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minima
     if btn_hovered {
         tooltip = Some((MARKS_BUTTON_LABEL, marks_btn));
     }
-    let marks_border = if st.marks_panel_open {
-        0xFF5DA9E9
-    } else if btn_hovered {
-        0xFF718096
-    } else {
-        0xFF3E4A57
-    };
-    game.native_fill(
-        batch,
-        [
-            marks_btn[0] - 1.0,
-            marks_btn[1] - 1.0,
-            marks_btn[2] + 2.0,
-            marks_btn[3] + 2.0,
-        ],
-        apply_tint(marks_border, tint),
-    );
     game.native_fill(batch, marks_btn, apply_tint(0xFF1A212A, tint));
     if !draw_gui_sprite_tinted_rect(game, batch, SPRITE_MARKS_BUTTON, marks_btn, tint) {
         draw_mark_icon(
@@ -3391,23 +3404,6 @@ fn draw_full_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minima
     if settings_hovered {
         tooltip = Some((SETTINGS_LABEL, settings_btn));
     }
-    let settings_border = if st.settings_panel_open {
-        0xFF5DA9E9
-    } else if settings_hovered {
-        0xFF718096
-    } else {
-        0xFF3E4A57
-    };
-    game.native_fill(
-        batch,
-        [
-            settings_btn[0] - 1.0,
-            settings_btn[1] - 1.0,
-            settings_btn[2] + 2.0,
-            settings_btn[3] + 2.0,
-        ],
-        apply_tint(settings_border, tint),
-    );
     game.native_fill(batch, settings_btn, apply_tint(0xFF1A212A, tint));
     if !draw_gui_sprite_tinted_rect(game, batch, SPRITE_SETTINGS, settings_btn, tint) {
         draw_disc(
@@ -3436,23 +3432,6 @@ fn draw_full_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minima
     if customize_hovered {
         tooltip = Some((CUSTOMIZE_LABEL, customize_btn));
     }
-    let customize_border = if st.customize_panel_open {
-        0xFF5DA9E9
-    } else if customize_hovered {
-        0xFF718096
-    } else {
-        0xFF3E4A57
-    };
-    game.native_fill(
-        batch,
-        [
-            customize_btn[0] - 1.0,
-            customize_btn[1] - 1.0,
-            customize_btn[2] + 2.0,
-            customize_btn[3] + 2.0,
-        ],
-        apply_tint(customize_border, tint),
-    );
     game.native_fill(batch, customize_btn, apply_tint(0xFF1A212A, tint));
     if !draw_gui_sprite_tinted_rect(game, batch, SPRITE_CUSTOMIZE, customize_btn, tint) {
         draw_disc(
