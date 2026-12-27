@@ -32,6 +32,9 @@ const SPRITE_PASSIVE_MOBS: &str = "recipes:gui/minimap/passive_mobs_button";
 const SPRITE_HOSTILE_MOBS: &str = "recipes:gui/minimap/hostile_mobs_button";
 const SPRITE_POINTER: &str = "recipes:gui/minimap/pointer";
 const SPRITE_SETTINGS: &str = "recipes:gui/minimap/settings";
+const SPRITE_CUSTOMIZE: &str = "recipes:gui/minimap/customize_btn";
+const BUTTON_TINT_DEFAULT_HUE: f32 = 210.0;
+const BUTTON_TINT_MAX_SATURATION: f32 = 0.8;
 const ICON_BUTTON_SIZE: f32 = 24.0;
 const MAX_MOB_LIMIT: usize = 64;
 const DEFAULT_MOB_LIMIT: usize = 10;
@@ -54,6 +57,12 @@ const MINIMAP_POS_TR_LABEL: &str = "Справа сверху";
 const MINIMAP_POS_BL_LABEL: &str = "Слева снизу";
 const MINIMAP_SHAPE_ROUND_LABEL: &str = "Круглая";
 const MINIMAP_SHAPE_SQUARE_LABEL: &str = "Квадратная";
+const CUSTOMIZE_LABEL: &str = "Персонализация";
+const CUSTOMIZE_HUE_LABEL: &str = "Оттенок";
+const CUSTOMIZE_SATURATION_LABEL: &str = "Насыщенность";
+const CUSTOMIZE_HINT: &str = "Оттенок применяется ко всем кнопкам карты";
+const CUSTOMIZE_HUE_MAX: f32 = 360.0;
+const CUSTOMIZE_SATURATION_STEP: f32 = 60.0;
 const MARK_FIND_LABEL: &str = "Найти";
 const MARK_TELEPORT_LABEL: &str = "Телепорт";
 const MARK_DELETE_LABEL: &str = "Удалить";
@@ -165,6 +174,10 @@ struct MinimapState {
     mark_draft: Option<MarkDraft>,
     marks_panel_open: bool,
     settings_panel_open: bool,
+    customize_panel_open: bool,
+    customize_dragging: Option<usize>,
+    button_hue: f32,
+    button_tint_strength: f32,
     settings_focus_hostile: bool,
     passive_mob_limit: usize,
     passive_mob_input: String,
@@ -207,6 +220,10 @@ impl Default for MinimapState {
             mark_draft: None,
             marks_panel_open: false,
             settings_panel_open: false,
+            customize_panel_open: false,
+            customize_dragging: None,
+            button_hue: BUTTON_TINT_DEFAULT_HUE,
+            button_tint_strength: 0.0,
             settings_focus_hostile: false,
             passive_mob_limit: DEFAULT_MOB_LIMIT,
             passive_mob_input: DEFAULT_MOB_LIMIT.to_string(),
@@ -252,6 +269,8 @@ fn reset_map_ui(st: &mut MinimapState) {
     st.mark_draft = None;
     st.marks_panel_open = false;
     st.settings_panel_open = false;
+    st.customize_panel_open = false;
+    st.customize_dragging = None;
     st.settings_focus_hostile = false;
     st.pending_chat = None;
     st.context_menu = None;
@@ -347,6 +366,8 @@ pub fn on_key(game: &mut crate::game::Game<'_>, key: &str, pressed: bool) {
         st.fullmap_open = false;
         st.marks_panel_open = false;
         st.settings_panel_open = false;
+        st.customize_panel_open = false;
+        st.customize_dragging = None;
         st.settings_focus_hostile = false;
         st.mark_draft = None;
         st.context_menu = None;
@@ -385,6 +406,8 @@ pub fn on_key(game: &mut crate::game::Game<'_>, key: &str, pressed: bool) {
         let mut st = state();
         st.fullmap_open = false;
         st.settings_panel_open = false;
+        st.customize_panel_open = false;
+        st.customize_dragging = None;
         st.settings_focus_hostile = false;
         st.mark_draft = None;
         st.context_menu = None;
@@ -406,6 +429,8 @@ pub fn on_key(game: &mut crate::game::Game<'_>, key: &str, pressed: bool) {
         st.pan_z = 0.0;
         st.marks_panel_open = false;
         st.settings_panel_open = false;
+        st.customize_panel_open = false;
+        st.customize_dragging = None;
         st.settings_focus_hostile = false;
         st.context_menu = None;
         st.drag_suppressed = false;
@@ -569,6 +594,7 @@ pub fn on_tick(game: &mut crate::game::Game<'_>) {
     if game.native_mod_screen() != Some(MOD_ID) {
         st.context_menu = None;
         st.mark_draft = None;
+        st.customize_dragging = None;
         st.drag_suppressed = false;
         st.slider_dragging = false;
         return;
@@ -680,6 +706,29 @@ pub fn on_screen_press(
             *canceled = true;
             return;
         }
+        if st.customize_panel_open {
+            let panel = customize_panel_rect(0.0, FULLMAP_TOP, w, map_h);
+            if point_in_rect([mx, my], panel) {
+                for row in 0..2 {
+                    let track = customize_slider_track(panel, row);
+                    let hit = [
+                        track[0] - 8.0,
+                        track[1] - 8.0,
+                        track[2] + 16.0,
+                        track[3] + 16.0,
+                    ];
+                    if point_in_rect([mx, my], hit) {
+                        st.customize_dragging = Some(row);
+                        set_customize_slider(&mut st, row, mx, track);
+                        break;
+                    }
+                }
+                st.context_menu = None;
+                st.drag_suppressed = true;
+                *canceled = true;
+                return;
+            }
+        }
         if zoom_slider_hit([mx, my], h) {
             st.view_blocks = zoom_slider_view(my, map_y, map_h);
             st.slider_dragging = true;
@@ -725,6 +774,7 @@ pub fn on_screen_press(
                     });
                     st.marks_panel_open = false;
                     st.settings_panel_open = false;
+                    st.customize_panel_open = false;
                     st.settings_focus_hostile = false;
                 }
                 st.drag_suppressed = true;
@@ -830,7 +880,23 @@ pub fn on_screen_press(
             st.settings_panel_open = !st.settings_panel_open;
             if st.settings_panel_open {
                 st.marks_panel_open = false;
+                st.customize_panel_open = false;
                 st.settings_focus_hostile = false;
+            }
+            st.context_menu = None;
+            st.drag_suppressed = true;
+            *canceled = true;
+            return;
+        }
+        let customize_btn = customize_button_rect(h);
+        if point_in_rect([mx, my], customize_btn) {
+            st.customize_panel_open = !st.customize_panel_open;
+            if st.customize_panel_open {
+                st.marks_panel_open = false;
+                st.settings_panel_open = false;
+                st.settings_focus_hostile = false;
+            } else {
+                st.customize_dragging = None;
             }
             st.context_menu = None;
             st.drag_suppressed = true;
@@ -842,6 +908,8 @@ pub fn on_screen_press(
             st.marks_panel_open = !st.marks_panel_open;
             if st.marks_panel_open {
                 st.settings_panel_open = false;
+                st.customize_panel_open = false;
+                st.settings_focus_hostile = false;
             }
             st.drag_suppressed = true;
             *canceled = true;
@@ -856,6 +924,7 @@ pub fn on_screen_release(game: &crate::game::Game<'_>, button: i32) {
     let mut st = state();
     st.drag_suppressed = false;
     st.slider_dragging = false;
+    st.customize_dragging = None;
 }
 
 pub fn on_screen_drag(
@@ -872,6 +941,14 @@ pub fn on_screen_drag(
     let map_w = rect[2].max(1.0);
     let map_h = (rect[3] - FULLMAP_TOP - FULLMAP_BOTTOM).max(1.0);
     let mut st = state();
+    if let Some(row) = st.customize_dragging {
+        let panel = customize_panel_rect(0.0, FULLMAP_TOP, map_w, map_h);
+        let track = customize_slider_track(panel, row);
+        set_customize_slider(&mut st, row, mouse[0], track);
+        st.context_menu = None;
+        *canceled = true;
+        return;
+    }
     if st.mark_draft.is_some() {
         *canceled = true;
         return;
@@ -1429,6 +1506,46 @@ fn batch_tint(argb: u32) -> u32 {
     u32::from_le_bytes([r, g, b, a])
 }
 
+fn button_tint(st: &MinimapState) -> u32 {
+    let strength = (st.button_tint_strength / 100.0).clamp(0.0, 1.0);
+    if strength <= 0.001 {
+        return 0xFFFF_FFFF;
+    }
+    let saturation = (strength * BUTTON_TINT_MAX_SATURATION).clamp(0.0, 0.95);
+    hsv_to_rgb(st.button_hue, saturation, 1.0) | 0xFF00_0000
+}
+
+fn apply_tint(color: u32, tint: u32) -> u32 {
+    let alpha = (color >> 24) & 0xFF;
+    if alpha == 0 || tint == 0xFFFF_FFFF {
+        return color;
+    }
+    let scale = |shift: u32| -> u32 {
+        let base = (color >> shift) & 0xFF;
+        let factor = (tint >> shift) & 0xFF;
+        (base * factor + 127) / 255
+    };
+    (alpha << 24) | (scale(16) << 16) | (scale(8) << 8) | scale(0)
+}
+
+fn draw_gui_sprite_tinted_rect(
+    game: &crate::game::Game<'_>,
+    batch: &mut HudBatch,
+    sprite: &str,
+    rect: [f32; 4],
+    tint: u32,
+) -> bool {
+    draw_gui_sprite_tinted(
+        game,
+        batch,
+        sprite,
+        rect[0] + rect[2] * 0.5,
+        rect[1] + rect[3] * 0.5,
+        rect[2].min(rect[3]),
+        batch_tint(tint),
+    )
+}
+
 fn draw_gui_sprite_rotated(
     game: &crate::game::Game<'_>,
     batch: &mut HudBatch,
@@ -1681,6 +1798,7 @@ fn draw_mob_toggle(
     active: bool,
     accent: u32,
     cursor: [f32; 2],
+    tint: u32,
 ) {
     let hovered = point_in_rect(cursor, rect);
     let border = if active {
@@ -1693,10 +1811,10 @@ fn draw_mob_toggle(
     game.native_fill(
         batch,
         [rect[0] - 1.0, rect[1] - 1.0, rect[2] + 2.0, rect[3] + 2.0],
-        border,
+        apply_tint(border, tint),
     );
-    game.native_fill(batch, rect, 0xFF1A212A);
-    if !draw_gui_sprite(game, batch, sprite, rect) {
+    game.native_fill(batch, rect, apply_tint(0xFF1A212A, tint));
+    if !draw_gui_sprite_tinted_rect(game, batch, sprite, rect, tint) {
         let cx = rect[0] + rect[2] * 0.5;
         let cy = rect[1] + rect[3] * 0.5;
         draw_disc(
@@ -1705,13 +1823,13 @@ fn draw_mob_toggle(
             cx,
             cy,
             rect[2] * 0.32,
-            if active { accent } else { 0xFF6B747E },
+            apply_tint(if active { accent } else { 0xFF6B747E }, tint),
         );
     }
     if !active {
         game.native_fill(batch, rect, 0x99000000);
     } else if hovered {
-        game.native_fill(batch, rect, 0x22FFFFFF);
+        game.native_fill(batch, rect, apply_tint(0x22FFFFFF, tint));
     }
 }
 
@@ -2222,6 +2340,16 @@ fn settings_button_rect(h: f32) -> [f32; 4] {
     ]
 }
 
+fn customize_button_rect(h: f32) -> [f32; 4] {
+    let settings = settings_button_rect(h);
+    [
+        settings[0] + settings[2] + 6.0,
+        settings[1],
+        ICON_BUTTON_SIZE,
+        ICON_BUTTON_SIZE,
+    ]
+}
+
 fn settings_input_rect(panel_x: f32, panel_y: f32, panel_w: f32, row: usize) -> [f32; 4] {
     [
         panel_x + panel_w - 86.0,
@@ -2280,6 +2408,37 @@ fn marks_panel_rect(map_x: f32, map_y: f32, map_w: f32, map_h: f32) -> [f32; 4] 
     [px, py, panel_w, panel_h]
 }
 
+fn customize_panel_rect(map_x: f32, map_y: f32, map_w: f32, map_h: f32) -> [f32; 4] {
+    let panel_w = (map_w * 0.5)
+        .clamp(360.0, 520.0)
+        .min((map_w - 24.0).max(160.0));
+    let panel_h = 192.0_f32.min((map_h - 24.0).max(140.0));
+    let px = map_x + (map_w - panel_w) * 0.5;
+    let py = map_y + (map_h - panel_h) * 0.5;
+    [px, py, panel_w, panel_h]
+}
+
+fn customize_slider_track(panel: [f32; 4], row: usize) -> [f32; 4] {
+    [
+        panel[0] + 20.0,
+        panel[1] + 62.0 + row as f32 * 56.0,
+        (panel[2] - 40.0).max(1.0),
+        10.0,
+    ]
+}
+
+fn set_customize_slider(st: &mut MinimapState, row: usize, mx: f32, track: [f32; 4]) {
+    let frac = ((mx - track[0]) / track[2].max(1.0)).clamp(0.0, 1.0);
+    if row == 0 {
+        st.button_hue = frac * CUSTOMIZE_HUE_MAX;
+        if st.button_tint_strength <= 0.001 {
+            st.button_tint_strength = CUSTOMIZE_SATURATION_STEP;
+        }
+    } else {
+        st.button_tint_strength = frac * 100.0;
+    }
+}
+
 fn marks_max_rows(panel_h: f32) -> usize {
     ((panel_h - 42.0) / 24.0).floor().max(1.0) as usize
 }
@@ -2324,6 +2483,7 @@ fn draw_small_button(
     cursor: [f32; 2],
     hover_color: u32,
     enabled: bool,
+    tint: u32,
 ) {
     let hovered = point_in_rect(cursor, rect);
     game.native_fill(
@@ -2338,7 +2498,7 @@ fn draw_small_button(
     } else {
         0xFF303842
     };
-    game.native_fill(batch, rect, fill);
+    game.native_fill(batch, rect, apply_tint(fill, tint));
     let tw = game.native_text_width(label);
     game.native_text(
         batch,
@@ -2420,6 +2580,7 @@ fn draw_marks_panel(
     }
 
     let cursor = game.native_cursor();
+    let tint = button_tint(st);
     let teleport_enabled = can_use_commands(game);
     let mut disabled_tooltip: Option<[f32; 4]> = None;
     for (i, mark) in marks.iter().take(max_rows).enumerate() {
@@ -2447,6 +2608,7 @@ fn draw_marks_panel(
             cursor,
             0xFF2D5A8C,
             true,
+            tint,
         );
         draw_small_button(
             game,
@@ -2456,6 +2618,7 @@ fn draw_marks_panel(
             cursor,
             0xFF2D6A4A,
             teleport_enabled,
+            tint,
         );
         if !teleport_enabled && point_in_rect(cursor, teleport_rect) {
             disabled_tooltip = Some(teleport_rect);
@@ -2468,6 +2631,7 @@ fn draw_marks_panel(
             cursor,
             0xFF8C2D2D,
             true,
+            tint,
         );
     }
     if let Some(anchor) = disabled_tooltip {
@@ -2516,6 +2680,7 @@ fn draw_settings_toggle(
     label: &str,
     cursor: [f32; 2],
     active: bool,
+    tint: u32,
 ) {
     let hovered = point_in_rect(cursor, rect);
     let border = if active {
@@ -2528,7 +2693,7 @@ fn draw_settings_toggle(
     game.native_fill(
         batch,
         [rect[0] - 1.0, rect[1] - 1.0, rect[2] + 2.0, rect[3] + 2.0],
-        border,
+        apply_tint(border, tint),
     );
     let fill = if active {
         0xFF2D5A8C
@@ -2537,7 +2702,7 @@ fn draw_settings_toggle(
     } else {
         0xFF1A212A
     };
-    game.native_fill(batch, rect, fill);
+    game.native_fill(batch, rect, apply_tint(fill, tint));
     let tw = game.native_text_width(label);
     game.native_text(
         batch,
@@ -2590,6 +2755,7 @@ fn draw_settings_panel(
     );
 
     let cursor = game.native_cursor();
+    let tint = button_tint(st);
     let rows: [(&str, &String, bool); 2] = [
         (SETTINGS_PASSIVE_MOBS_LABEL, &st.passive_mob_input, false),
         (SETTINGS_HOSTILE_MOBS_LABEL, &st.hostile_mob_input, true),
@@ -2690,6 +2856,7 @@ fn draw_settings_panel(
             label,
             cursor,
             st.minimap_position == position,
+            tint,
         );
     }
     game.native_text(
@@ -2705,7 +2872,15 @@ fn draw_settings_panel(
         (MinimapShape::Square, MINIMAP_SHAPE_SQUARE_LABEL),
     ];
     for (rect, (shape, label)) in shape_rects.into_iter().zip(shapes) {
-        draw_settings_toggle(game, batch, rect, label, cursor, st.minimap_shape == shape);
+        draw_settings_toggle(
+            game,
+            batch,
+            rect,
+            label,
+            cursor,
+            st.minimap_shape == shape,
+            tint,
+        );
     }
 }
 
@@ -2830,6 +3005,7 @@ fn draw_mark_dialog(
     );
 
     let cursor = game.native_cursor();
+    let tint = button_tint(st);
     let (cancel_rect, confirm_rect) = mark_dialog_button_rects([px, py, panel_w, panel_h]);
     draw_small_button(
         game,
@@ -2839,6 +3015,7 @@ fn draw_mark_dialog(
         cursor,
         0xFF8C2D2D,
         true,
+        tint,
     );
     draw_small_button(
         game,
@@ -2848,6 +3025,123 @@ fn draw_mark_dialog(
         cursor,
         0xFF2D6A4A,
         true,
+        tint,
+    );
+}
+
+fn draw_customize_panel(
+    game: &crate::game::Game<'_>,
+    batch: &mut HudBatch,
+    st: &MinimapState,
+    map_x: f32,
+    map_y: f32,
+    map_w: f32,
+    map_h: f32,
+) {
+    let [px, py, panel_w, panel_h] = customize_panel_rect(map_x, map_y, map_w, map_h);
+    let tint = button_tint(st);
+
+    game.native_fill(batch, [px + 4.0, py + 4.0, panel_w, panel_h], 0x66000000);
+    game.native_fill(batch, [px, py, panel_w, panel_h], 0xB88FA3B8);
+    game.native_fill(
+        batch,
+        [px + 1.0, py + 1.0, panel_w - 2.0, panel_h - 2.0],
+        0xB0000000,
+    );
+    game.native_fill(batch, [px + 1.0, py + 1.0, panel_w - 2.0, 24.0], 0xCC1B2838);
+    game.native_fill(batch, [px + 1.0, py + 25.0, panel_w - 2.0, 1.0], 0xCC3A4A5C);
+    game.native_text(
+        batch,
+        CUSTOMIZE_LABEL,
+        [px + 12.0, py + 9.0],
+        0xFFFFFFFF,
+        true,
+    );
+    let preview = [px + panel_w - 44.0, py + 5.0, 32.0, 16.0];
+    game.native_fill(
+        batch,
+        [
+            preview[0] - 1.0,
+            preview[1] - 1.0,
+            preview[2] + 2.0,
+            preview[3] + 2.0,
+        ],
+        0xFF8FA3B8,
+    );
+    game.native_fill(batch, preview, apply_tint(0xFF3A546E, tint));
+
+    let hue_text = format!("{:.0}°", st.button_hue.round());
+    let sat_text = format!("{:.0}%", st.button_tint_strength.round());
+    let rows: [(&str, &str, f32, bool); 2] = [
+        (
+            CUSTOMIZE_HUE_LABEL,
+            hue_text.as_str(),
+            (st.button_hue / CUSTOMIZE_HUE_MAX).clamp(0.0, 1.0),
+            true,
+        ),
+        (
+            CUSTOMIZE_SATURATION_LABEL,
+            sat_text.as_str(),
+            (st.button_tint_strength / 100.0).clamp(0.0, 1.0),
+            false,
+        ),
+    ];
+    for (row, (label, value, frac, is_hue)) in rows.into_iter().enumerate() {
+        let track = customize_slider_track([px, py, panel_w, panel_h], row);
+        let label_y = track[1] - 20.0;
+        game.native_text(batch, label, [px + 20.0, label_y], 0xFFE8EEF5, false);
+        let value_w = game.native_text_width(value);
+        game.native_text(
+            batch,
+            value,
+            [px + panel_w - 20.0 - value_w, label_y],
+            0xFFB8C7D9,
+            false,
+        );
+        game.native_fill(
+            batch,
+            [
+                track[0] - 2.0,
+                track[1] - 2.0,
+                track[2] + 4.0,
+                track[3] + 4.0,
+            ],
+            0xFF000000,
+        );
+        let segments = 48usize;
+        let seg_w = track[2] / segments as f32;
+        for i in 0..segments {
+            let color = if is_hue {
+                let hue = i as f32 / segments as f32 * CUSTOMIZE_HUE_MAX;
+                hsv_to_rgb(hue, BUTTON_TINT_MAX_SATURATION, 1.0) | 0xFF00_0000
+            } else {
+                let sat = i as f32 / (segments - 1) as f32 * BUTTON_TINT_MAX_SATURATION;
+                hsv_to_rgb(st.button_hue, sat, 1.0) | 0xFF00_0000
+            };
+            game.native_fill(
+                batch,
+                [track[0] + i as f32 * seg_w, track[1], seg_w + 0.5, track[3]],
+                color,
+            );
+        }
+        let thumb_x = track[0] + track[2] * frac;
+        game.native_fill(
+            batch,
+            [thumb_x - 4.0, track[1] - 5.0, 8.0, track[3] + 10.0],
+            0xFF000000,
+        );
+        game.native_fill(
+            batch,
+            [thumb_x - 2.5, track[1] - 3.5, 5.0, track[3] + 7.0],
+            0xFFFFFFFF,
+        );
+    }
+    game.native_text(
+        batch,
+        CUSTOMIZE_HINT,
+        [px + 20.0, py + panel_h - 24.0],
+        0xFFB0BEC5,
+        false,
     );
 }
 
@@ -2889,6 +3183,7 @@ fn draw_full_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minima
     );
 
     let cursor = game.native_cursor();
+    let tint = button_tint(st);
     let (passive_btn, hostile_btn) = mob_toggle_rects(game, w);
     let mut tooltip: Option<(&str, [f32; 4])> = None;
     if point_in_rect(cursor, passive_btn) {
@@ -2904,6 +3199,7 @@ fn draw_full_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minima
         st.show_passive_mobs,
         MOB_PASSIVE_COLOR,
         cursor,
+        tint,
     );
     draw_mob_toggle(
         game,
@@ -2913,6 +3209,7 @@ fn draw_full_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minima
         st.show_hostile_mobs,
         MOB_HOSTILE_COLOR,
         cursor,
+        tint,
     );
 
     let map_x = 0.0_f32;
@@ -3044,6 +3341,9 @@ fn draw_full_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minima
     if st.settings_panel_open {
         draw_settings_panel(game, batch, st, map_x, map_y, map_w, map_h);
     }
+    if st.customize_panel_open {
+        draw_customize_panel(game, batch, st, map_x, map_y, map_w, map_h);
+    }
 
     draw_zoom_slider(game, batch, st, map_y, map_h);
 
@@ -3069,21 +3369,21 @@ fn draw_full_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minima
             marks_btn[2] + 2.0,
             marks_btn[3] + 2.0,
         ],
-        marks_border,
+        apply_tint(marks_border, tint),
     );
-    game.native_fill(batch, marks_btn, 0xFF1A212A);
-    if !draw_gui_sprite(game, batch, SPRITE_MARKS_BUTTON, marks_btn) {
+    game.native_fill(batch, marks_btn, apply_tint(0xFF1A212A, tint));
+    if !draw_gui_sprite_tinted_rect(game, batch, SPRITE_MARKS_BUTTON, marks_btn, tint) {
         draw_mark_icon(
             game,
             batch,
             marks_btn[0] + marks_btn[2] * 0.5,
             marks_btn[1] + marks_btn[3] * 0.5,
             0.9,
-            0xFFE53935,
+            apply_tint(0xFFE53935, tint),
         );
     }
     if btn_hovered {
-        game.native_fill(batch, marks_btn, 0x22FFFFFF);
+        game.native_fill(batch, marks_btn, apply_tint(0x22FFFFFF, tint));
     }
 
     let settings_btn = settings_button_rect(h);
@@ -3106,17 +3406,17 @@ fn draw_full_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minima
             settings_btn[2] + 2.0,
             settings_btn[3] + 2.0,
         ],
-        settings_border,
+        apply_tint(settings_border, tint),
     );
-    game.native_fill(batch, settings_btn, 0xFF1A212A);
-    if !draw_gui_sprite(game, batch, SPRITE_SETTINGS, settings_btn) {
+    game.native_fill(batch, settings_btn, apply_tint(0xFF1A212A, tint));
+    if !draw_gui_sprite_tinted_rect(game, batch, SPRITE_SETTINGS, settings_btn, tint) {
         draw_disc(
             game,
             batch,
             settings_btn[0] + settings_btn[2] * 0.5,
             settings_btn[1] + settings_btn[3] * 0.5,
             7.0,
-            0xFFB8C7D9,
+            apply_tint(0xFFB8C7D9, tint),
         );
         draw_disc(
             game,
@@ -3124,11 +3424,56 @@ fn draw_full_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minima
             settings_btn[0] + settings_btn[2] * 0.5,
             settings_btn[1] + settings_btn[3] * 0.5,
             3.0,
-            0xFF1A212A,
+            apply_tint(0xFF1A212A, tint),
         );
     }
     if settings_hovered {
-        game.native_fill(batch, settings_btn, 0x22FFFFFF);
+        game.native_fill(batch, settings_btn, apply_tint(0x22FFFFFF, tint));
+    }
+
+    let customize_btn = customize_button_rect(h);
+    let customize_hovered = point_in_rect(cursor, customize_btn);
+    if customize_hovered {
+        tooltip = Some((CUSTOMIZE_LABEL, customize_btn));
+    }
+    let customize_border = if st.customize_panel_open {
+        0xFF5DA9E9
+    } else if customize_hovered {
+        0xFF718096
+    } else {
+        0xFF3E4A57
+    };
+    game.native_fill(
+        batch,
+        [
+            customize_btn[0] - 1.0,
+            customize_btn[1] - 1.0,
+            customize_btn[2] + 2.0,
+            customize_btn[3] + 2.0,
+        ],
+        apply_tint(customize_border, tint),
+    );
+    game.native_fill(batch, customize_btn, apply_tint(0xFF1A212A, tint));
+    if !draw_gui_sprite_tinted_rect(game, batch, SPRITE_CUSTOMIZE, customize_btn, tint) {
+        draw_disc(
+            game,
+            batch,
+            customize_btn[0] + customize_btn[2] * 0.5,
+            customize_btn[1] + customize_btn[3] * 0.5,
+            7.0,
+            apply_tint(0xFFB8C7D9, tint),
+        );
+        draw_disc(
+            game,
+            batch,
+            customize_btn[0] + customize_btn[2] * 0.5,
+            customize_btn[1] + customize_btn[3] * 0.5,
+            3.0,
+            apply_tint(0xFF1A212A, tint),
+        );
+    }
+    if customize_hovered {
+        game.native_fill(batch, customize_btn, apply_tint(0x22FFFFFF, tint));
     }
 
     let footer = "Перетаскивание мышью: двигать карту   |   Колесо: зум   |   M / Esc: закрыть";
@@ -3137,7 +3482,7 @@ fn draw_full_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minima
         batch,
         footer,
         [
-            (w - footer_width - 12.0).max(settings_btn[0] + settings_btn[2] + 8.0),
+            (w - footer_width - 12.0).max(customize_btn[0] + customize_btn[2] + 8.0),
             h - 18.0,
         ],
         0xFFB0BEC5,
@@ -3173,7 +3518,7 @@ fn draw_full_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minima
         game.native_fill(
             batch,
             [menu.button_x, menu.button_y, menu.button_w, menu.button_h],
-            if hovered { 0xFF2D5A8C } else { 0xFF262626 },
+            apply_tint(if hovered { 0xFF2D5A8C } else { 0xFF262626 }, tint),
         );
         game.native_fill(
             batch,
@@ -3183,7 +3528,7 @@ fn draw_full_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minima
                 menu.button_w - 2.0,
                 1.0,
             ],
-            0x33FFFFFF,
+            apply_tint(0x33FFFFFF, tint),
         );
         game.native_text(
             batch,
