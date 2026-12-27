@@ -1397,8 +1397,9 @@ fn draw_mob_pointer(
     radius: f32,
     yaw: f32,
     color: u32,
+    pointer_scale: f32,
 ) {
-    let size = (radius * 3.5).max(6.0);
+    let size = ((radius * 3.5).max(6.0) * pointer_scale).max(1.0);
     if !draw_gui_sprite_rotated(
         game,
         batch,
@@ -1409,8 +1410,16 @@ fn draw_mob_pointer(
         yaw,
         batch_tint(color),
     ) {
-        draw_disc(game, batch, cx, cy, radius + 1.2, MOB_OUTLINE_COLOR);
-        draw_disc(game, batch, cx, cy, radius, color);
+        let scale = pointer_scale.max(0.01);
+        draw_disc(
+            game,
+            batch,
+            cx,
+            cy,
+            (radius + 1.2) * scale,
+            MOB_OUTLINE_COLOR,
+        );
+        draw_disc(game, batch, cx, cy, radius * scale, color);
     }
 }
 
@@ -1428,6 +1437,7 @@ fn draw_map_mobs(
     scale_y: f32,
     radius: f32,
     circular: bool,
+    pointer_scale: f32,
 ) {
     if !st.show_passive_mobs && !st.show_hostile_mobs {
         return;
@@ -1472,11 +1482,29 @@ fn draw_map_mobs(
     }
     passive_mobs.sort_by(|a, b| a.0.total_cmp(&b.0));
     for (_, mx, my, yaw) in passive_mobs.into_iter().take(passive_limit) {
-        draw_mob_pointer(game, batch, mx, my, radius, yaw, MOB_PASSIVE_COLOR);
+        draw_mob_pointer(
+            game,
+            batch,
+            mx,
+            my,
+            radius,
+            yaw,
+            MOB_PASSIVE_COLOR,
+            pointer_scale,
+        );
     }
     hostile_mobs.sort_by(|a, b| a.0.total_cmp(&b.0));
     for (_, mx, my, yaw) in hostile_mobs.into_iter().take(hostile_limit) {
-        draw_mob_pointer(game, batch, mx, my, radius, yaw, MOB_HOSTILE_COLOR);
+        draw_mob_pointer(
+            game,
+            batch,
+            mx,
+            my,
+            radius,
+            yaw,
+            MOB_HOSTILE_COLOR,
+            pointer_scale,
+        );
     }
 }
 
@@ -1884,6 +1912,7 @@ fn draw_hud_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minimap
         size / view,
         3.0,
         circular,
+        0.5,
     );
     for mark in st
         .marks
@@ -1898,7 +1927,7 @@ fn draw_hud_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minimap
     }
     let marker_x = x + (pimg_x - sx).clamp(0.0, view) * (size / view);
     let marker_y = y + (pimg_z - sy).clamp(0.0, view) * (size / view);
-    draw_player_marker(game, batch, marker_x, marker_y, player.yaw, 0.9);
+    draw_player_marker(game, batch, marker_x, marker_y, player.yaw, 0.45);
 
     if circular {
         let n_width = game.native_text_width("N");
@@ -2548,6 +2577,7 @@ fn draw_full_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minima
             scale_y,
             4.2 * pointer_factor,
             false,
+            1.0,
         );
         for mark in st
             .marks
