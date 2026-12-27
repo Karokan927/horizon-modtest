@@ -22,6 +22,9 @@ const MAP_TILE_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 const MAP_DIR_NAME: &str = "recipes";
 const MAP_FILE_NAME: &str = "minimap.bin";
 const MAP_FILE_MAGIC: &[u8; 8] = b"RCPMAP01";
+const MARKS_FILE_NAME: &str = "marks.bin";
+const MARKS_FILE_MAGIC: &[u8; 8] = b"RCPMRK01";
+const MAX_SAVED_MARKS: u32 = 100_000;
 const SETTINGS_FILE_KEY: &str = "minimap.cfg";
 const SETTINGS_SAVE_INTERVAL: Duration = Duration::from_millis(350);
 const CHUNK_PIXELS: usize = 16 * 16;
@@ -103,7 +106,7 @@ struct MapMark {
     x: f64,
     z: f64,
     surface_y: Option<f64>,
-    dimension: &'static str,
+    dimension: String,
     name: String,
     color: u32,
 }
@@ -173,6 +176,8 @@ struct MinimapState {
     pan_x: f64,
     pan_z: f64,
     marks: Vec<MapMark>,
+    marks_dirty: bool,
+    marks_path: Option<PathBuf>,
     mark_draft: Option<MarkDraft>,
     marks_panel_open: bool,
     settings_panel_open: bool,
@@ -222,6 +227,8 @@ impl Default for MinimapState {
             pan_x: 0.0,
             pan_z: 0.0,
             marks: Vec::new(),
+            marks_dirty: false,
+            marks_path: None,
             mark_draft: None,
             marks_panel_open: false,
             settings_panel_open: false,
@@ -429,17 +436,27 @@ fn clear_world_state(st: &mut MinimapState) {
     st.tiles_revision = 0;
     st.cache_dirty = false;
     st.map_path = None;
+    st.marks_dirty = false;
+    st.marks_path = None;
 }
 
 pub fn on_world_lifecycle(game: &mut crate::game::Game<'_>, phase: crate::mod_api::WorldPhase) {
     use crate::mod_api::WorldPhase;
     if phase == WorldPhase::WorldOpenReady {
-        let path = game
-            .native_world_dir()
+        let world_dir = game.native_world_dir();
+        let path = world_dir
+            .as_ref()
             .map(|dir| dir.join(MAP_DIR_NAME).join(MAP_FILE_NAME));
+        let marks_path = world_dir
+            .as_ref()
+            .map(|dir| dir.join(MAP_DIR_NAME).join(MARKS_FILE_NAME));
         let tiles = match &path {
             Some(file) => load_map_cache(file),
             None => HashMap::new(),
+        };
+        let marks = match &marks_path {
+            Some(file) => load_marks_file(file),
+            None => Vec::new(),
         };
         let mut st = state();
         reset_map_ui(&mut st);
@@ -448,6 +465,9 @@ pub fn on_world_lifecycle(game: &mut crate::game::Game<'_>, phase: crate::mod_ap
         st.tiles = tiles;
         st.cache_dirty = false;
         st.map_path = path;
+        st.marks = marks;
+        st.marks_dirty = false;
+        st.marks_path = marks_path;
         st.last_sample = None;
         st.last_sample_pos = (0, 0);
         return;
@@ -466,6 +486,12 @@ pub fn on_world_lifecycle(game: &mut crate::game::Game<'_>, phase: crate::mod_ap
             }
         }
         save_map_settings(game, &mut st);
+        if st.marks_dirty && st.marks_path.is_none() {
+            st.marks_path = game
+                .native_world_dir()
+                .map(|dir| dir.join(MAP_DIR_NAME).join(MARKS_FILE_NAME));
+        }
+        flush_marks(&mut st);
         clear_world_state(&mut st);
         return;
     }
@@ -478,6 +504,12 @@ pub fn on_world_save(game: &crate::game::Game<'_>) {
     if st.settings_dirty {
         save_map_settings(game, &mut st);
     }
+    if st.marks_dirty && st.marks_path.is_none() {
+        st.marks_path = game
+            .native_world_dir()
+            .map(|dir| dir.join(MAP_DIR_NAME).join(MARKS_FILE_NAME));
+    }
+    flush_marks(&mut st);
     if !st.cache_dirty {
         return;
     }
@@ -653,10 +685,11 @@ fn confirm_mark_draft(st: &mut MinimapState) {
         x: draft.x,
         z: draft.z,
         surface_y: draft.surface_y,
-        dimension: draft.dimension,
+        dimension: draft.dimension.to_string(),
         name,
         color,
     });
+    st.marks_dirty = true;
 }
 
 fn next_mark_color() -> u32 {
@@ -764,6 +797,7 @@ pub fn on_tick(game: &mut crate::game::Game<'_>) {
         return;
     }
     flush_map_settings(game, &mut st);
+    flush_marks(&mut st);
     if game.native_mod_screen() != Some(MOD_ID) {
         st.context_menu = None;
         st.mark_draft = None;
@@ -1052,6 +1086,7 @@ pub fn on_screen_press(
                         }
                     } else if let Some(idx) = delete_idx {
                         st.marks.remove(idx);
+                        st.marks_dirty = true;
                     }
                 }
                 return;
@@ -1237,6 +1272,119 @@ fn read_i16(bytes: &[u8], pos: &mut usize) -> Option<i16> {
     let value = i16::from_le_bytes([slice[0], slice[1]]);
     *pos = end;
     Some(value)
+}
+
+fn read_f64(bytes: &[u8], pos: &mut usize) -> Option<f64> {
+    let end = pos.checked_add(8)?;
+    let slice = bytes.get(*pos..end)?;
+    let value = f64::from_le_bytes(slice.try_into().ok()?);
+    *pos = end;
+    Some(value)
+}
+
+fn read_string(bytes: &[u8], pos: &mut usize, max_len: usize) -> Option<String> {
+    let len = read_u32(bytes, pos)? as usize;
+    if len > max_len {
+        return None;
+    }
+    let end = pos.checked_add(len)?;
+    let slice = bytes.get(*pos..end)?;
+    *pos = end;
+    String::from_utf8(slice.to_vec()).ok()
+}
+
+fn save_marks_file(path: &Path, marks: &[MapMark]) -> bool {
+    let mut out = Vec::new();
+    out.extend_from_slice(MARKS_FILE_MAGIC);
+    push_u32(&mut out, marks.len() as u32);
+    for mark in marks {
+        out.extend_from_slice(&mark.x.to_le_bytes());
+        out.extend_from_slice(&mark.z.to_le_bytes());
+        match mark.surface_y {
+            Some(y) => {
+                out.push(1);
+                out.extend_from_slice(&y.to_le_bytes());
+            }
+            None => out.push(0),
+        }
+        push_u32(&mut out, mark.color);
+        let dimension = mark.dimension.as_bytes();
+        push_u32(&mut out, dimension.len() as u32);
+        out.extend_from_slice(dimension);
+        let name = mark.name.as_bytes();
+        push_u32(&mut out, name.len() as u32);
+        out.extend_from_slice(name);
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    fs::write(path, &out).is_ok()
+}
+
+fn load_marks_file(path: &Path) -> Vec<MapMark> {
+    let Ok(bytes) = fs::read(path) else {
+        return Vec::new();
+    };
+    parse_marks_file(&bytes).unwrap_or_default()
+}
+
+fn parse_marks_file(bytes: &[u8]) -> Option<Vec<MapMark>> {
+    if bytes.len() < 12 || &bytes[0..8] != MARKS_FILE_MAGIC {
+        return None;
+    }
+    let mut pos = 8usize;
+    let count = read_u32(bytes, &mut pos)?;
+    if count > MAX_SAVED_MARKS {
+        return None;
+    }
+    let mut marks = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let x = read_f64(bytes, &mut pos)?;
+        let z = read_f64(bytes, &mut pos)?;
+        if !x.is_finite() || !z.is_finite() {
+            return None;
+        }
+        let has_surface = *bytes.get(pos)?;
+        pos += 1;
+        let surface_y = match has_surface {
+            0 => None,
+            1 => {
+                let y = read_f64(bytes, &mut pos)?;
+                if !y.is_finite() {
+                    return None;
+                }
+                Some(y)
+            }
+            _ => return None,
+        };
+        let color = read_u32(bytes, &mut pos)?;
+        let dimension = read_string(bytes, &mut pos, 256)?;
+        let name = read_string(bytes, &mut pos, MARK_NAME_MAX_CHARS * 4)?;
+        marks.push(MapMark {
+            x,
+            z,
+            surface_y,
+            dimension,
+            name,
+            color,
+        });
+    }
+    Some(marks)
+}
+
+fn flush_marks(st: &mut MinimapState) {
+    if !st.marks_dirty {
+        return;
+    }
+    let Some(path) = st.marks_path.clone() else {
+        return;
+    };
+    if save_marks_file(&path, &st.marks) {
+        st.marks_dirty = false;
+    }
 }
 
 fn save_map_cache(path: &Path, dimensions: &HashMap<String, HashMap<[i32; 2], ChunkTile>>) -> bool {
@@ -1711,6 +1859,25 @@ fn apply_tint(color: u32, tint: u32) -> u32 {
     (alpha << 24) | (scale(16) << 16) | (scale(8) << 8) | scale(0)
 }
 
+fn icon_action_tint(tint: u32, active: bool, hovered: bool) -> u32 {
+    let factor = if hovered || active {
+        0xFFFF_FFFF
+    } else {
+        0xFFD8_D8D8
+    };
+    apply_tint(tint, factor)
+}
+
+fn icon_toggle_tint(tint: u32, active: bool, hovered: bool) -> u32 {
+    let factor = match (active, hovered) {
+        (true, true) => 0xFFFF_FFFF,
+        (true, false) => 0xFFD8_D8D8,
+        (false, true) => 0xFFB8_B8B8,
+        (false, false) => 0xFF808080,
+    };
+    apply_tint(tint, factor)
+}
+
 fn draw_gui_sprite_tinted_rect(
     game: &crate::game::Game<'_>,
     batch: &mut HudBatch,
@@ -1984,8 +2151,8 @@ fn draw_mob_toggle(
     tint: u32,
 ) {
     let hovered = point_in_rect(cursor, rect);
-    game.native_fill(batch, rect, apply_tint(0xFF1A212A, tint));
-    if !draw_gui_sprite_tinted_rect(game, batch, sprite, rect, tint) {
+    let sprite_tint = icon_toggle_tint(tint, active, hovered);
+    if !draw_gui_sprite_tinted_rect(game, batch, sprite, rect, sprite_tint) {
         let cx = rect[0] + rect[2] * 0.5;
         let cy = rect[1] + rect[3] * 0.5;
         draw_disc(
@@ -1994,13 +2161,8 @@ fn draw_mob_toggle(
             cx,
             cy,
             rect[2] * 0.32,
-            apply_tint(if active { accent } else { 0xFF6B747E }, tint),
+            apply_tint(if active { accent } else { 0xFF6B747E }, sprite_tint),
         );
-    }
-    if !active {
-        game.native_fill(batch, rect, 0x99000000);
-    } else if hovered {
-        game.native_fill(batch, rect, apply_tint(0x22FFFFFF, tint));
     }
 }
 
@@ -3532,19 +3694,16 @@ fn draw_full_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minima
     if btn_hovered {
         tooltip = Some((MARKS_BUTTON_LABEL, marks_btn));
     }
-    game.native_fill(batch, marks_btn, apply_tint(0xFF1A212A, tint));
-    if !draw_gui_sprite_tinted_rect(game, batch, SPRITE_MARKS_BUTTON, marks_btn, tint) {
+    let marks_tint = icon_action_tint(tint, st.marks_panel_open, btn_hovered);
+    if !draw_gui_sprite_tinted_rect(game, batch, SPRITE_MARKS_BUTTON, marks_btn, marks_tint) {
         draw_mark_icon(
             game,
             batch,
             marks_btn[0] + marks_btn[2] * 0.5,
             marks_btn[1] + marks_btn[3] * 0.5,
             0.9,
-            apply_tint(0xFFE53935, tint),
+            apply_tint(0xFFE53935, marks_tint),
         );
-    }
-    if btn_hovered {
-        game.native_fill(batch, marks_btn, apply_tint(0x22FFFFFF, tint));
     }
 
     let settings_btn = settings_button_rect(h);
@@ -3552,15 +3711,15 @@ fn draw_full_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minima
     if settings_hovered {
         tooltip = Some((SETTINGS_LABEL, settings_btn));
     }
-    game.native_fill(batch, settings_btn, apply_tint(0xFF1A212A, tint));
-    if !draw_gui_sprite_tinted_rect(game, batch, SPRITE_SETTINGS, settings_btn, tint) {
+    let settings_tint = icon_action_tint(tint, st.settings_panel_open, settings_hovered);
+    if !draw_gui_sprite_tinted_rect(game, batch, SPRITE_SETTINGS, settings_btn, settings_tint) {
         draw_disc(
             game,
             batch,
             settings_btn[0] + settings_btn[2] * 0.5,
             settings_btn[1] + settings_btn[3] * 0.5,
             7.0,
-            apply_tint(0xFFB8C7D9, tint),
+            apply_tint(0xFFB8C7D9, settings_tint),
         );
         draw_disc(
             game,
@@ -3568,11 +3727,8 @@ fn draw_full_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minima
             settings_btn[0] + settings_btn[2] * 0.5,
             settings_btn[1] + settings_btn[3] * 0.5,
             3.0,
-            apply_tint(0xFF1A212A, tint),
+            apply_tint(0xFF1A212A, settings_tint),
         );
-    }
-    if settings_hovered {
-        game.native_fill(batch, settings_btn, apply_tint(0x22FFFFFF, tint));
     }
 
     let customize_btn = customize_button_rect(h);
@@ -3580,15 +3736,15 @@ fn draw_full_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minima
     if customize_hovered {
         tooltip = Some((CUSTOMIZE_LABEL, customize_btn));
     }
-    game.native_fill(batch, customize_btn, apply_tint(0xFF1A212A, tint));
-    if !draw_gui_sprite_tinted_rect(game, batch, SPRITE_CUSTOMIZE, customize_btn, tint) {
+    let customize_tint = icon_action_tint(tint, st.customize_panel_open, customize_hovered);
+    if !draw_gui_sprite_tinted_rect(game, batch, SPRITE_CUSTOMIZE, customize_btn, customize_tint) {
         draw_disc(
             game,
             batch,
             customize_btn[0] + customize_btn[2] * 0.5,
             customize_btn[1] + customize_btn[3] * 0.5,
             7.0,
-            apply_tint(0xFFB8C7D9, tint),
+            apply_tint(0xFFB8C7D9, customize_tint),
         );
         draw_disc(
             game,
@@ -3596,11 +3752,8 @@ fn draw_full_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minima
             customize_btn[0] + customize_btn[2] * 0.5,
             customize_btn[1] + customize_btn[3] * 0.5,
             3.0,
-            apply_tint(0xFF1A212A, tint),
+            apply_tint(0xFF1A212A, customize_tint),
         );
-    }
-    if customize_hovered {
-        game.native_fill(batch, customize_btn, apply_tint(0x22FFFFFF, tint));
     }
 
     let footer = "Перетаскивание мышью: двигать карту   |   Колесо: зум   |   M / Esc: закрыть";
