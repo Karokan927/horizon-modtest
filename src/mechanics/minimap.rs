@@ -42,6 +42,14 @@ const SETTINGS_PASSIVE_MOBS_LABEL: &str = "Мирные мобы на карте
 const SETTINGS_HOSTILE_MOBS_LABEL: &str = "Враждебные мобы на карте";
 const SETTINGS_HINT_1: &str = "Введите число от 0 до 64.";
 const SETTINGS_HINT_2: &str = "Мобы сверх лимита не рисуются на карте.";
+const SETTINGS_MINIMAP_HEADING: &str = "Мини карта";
+const SETTINGS_POSITION_LABEL: &str = "Положение";
+const SETTINGS_SHAPE_LABEL: &str = "Форма";
+const MINIMAP_POS_TL_LABEL: &str = "Слева сверху";
+const MINIMAP_POS_TR_LABEL: &str = "Справа сверху";
+const MINIMAP_POS_BL_LABEL: &str = "Слева снизу";
+const MINIMAP_SHAPE_ROUND_LABEL: &str = "Круглая";
+const MINIMAP_SHAPE_SQUARE_LABEL: &str = "Квадратная";
 const MARK_FIND_LABEL: &str = "Найти";
 const MARK_TELEPORT_LABEL: &str = "Телепорт";
 const MARK_DELETE_LABEL: &str = "Удалить";
@@ -54,6 +62,19 @@ const MOB_OUTLINE_COLOR: u32 = 0xDD000000;
 const FULLMAP_TOP: f32 = 32.0;
 const FULLMAP_BOTTOM: f32 = 28.0;
 const BOTTOM_BAR_HEIGHT: f32 = 26.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MinimapPosition {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MinimapShape {
+    Round,
+    Square,
+}
 
 #[derive(Clone, Copy)]
 struct MapMark {
@@ -125,6 +146,8 @@ struct MinimapState {
     context_menu: Option<ContextMenu>,
     drag_suppressed: bool,
     slider_dragging: bool,
+    minimap_position: MinimapPosition,
+    minimap_shape: MinimapShape,
     uploaded_version: u64,
 }
 
@@ -156,6 +179,8 @@ impl Default for MinimapState {
             context_menu: None,
             drag_suppressed: false,
             slider_dragging: false,
+            minimap_position: MinimapPosition::TopRight,
+            minimap_shape: MinimapShape::Square,
             uploaded_version: 0,
         }
     }
@@ -529,7 +554,7 @@ pub fn on_screen_press(
             }
         }
         if st.settings_panel_open {
-            let panel = marks_panel_rect(0.0, FULLMAP_TOP, w, map_h);
+            let panel = settings_panel_rect(0.0, FULLMAP_TOP, w, map_h);
             if point_in_rect([mx, my], panel) {
                 let passive_input = settings_input_rect(panel[0], panel[1], panel[2], 0);
                 let hostile_input = settings_input_rect(panel[0], panel[1], panel[2], 1);
@@ -537,6 +562,24 @@ pub fn on_screen_press(
                     st.settings_focus_hostile = false;
                 } else if point_in_rect([mx, my], hostile_input) {
                     st.settings_focus_hostile = true;
+                }
+                let pos_rects = settings_position_button_rects(panel[0], panel[1], panel[2]);
+                let positions = [
+                    MinimapPosition::TopLeft,
+                    MinimapPosition::TopRight,
+                    MinimapPosition::BottomLeft,
+                ];
+                for (rect, position) in pos_rects.into_iter().zip(positions) {
+                    if point_in_rect([mx, my], rect) {
+                        st.minimap_position = position;
+                    }
+                }
+                let shape_rects = settings_shape_button_rects(panel[0], panel[1], panel[2]);
+                let shapes = [MinimapShape::Round, MinimapShape::Square];
+                for (rect, shape) in shape_rects.into_iter().zip(shapes) {
+                    if point_in_rect([mx, my], rect) {
+                        st.minimap_shape = shape;
+                    }
                 }
                 st.context_menu = None;
                 st.drag_suppressed = true;
@@ -1170,6 +1213,66 @@ fn draw_disc(
     }
 }
 
+fn draw_circular_sprite(
+    game: &crate::game::Game<'_>,
+    batch: &mut HudBatch,
+    sprite: &str,
+    src: [f32; 4],
+    dst: [f32; 4],
+) {
+    let [dx, dy, dw, dh] = dst;
+    let [sx, sy, sw, sh] = src;
+    if dw <= 0.0 || dh <= 0.0 || sw <= 0.0 || sh <= 0.0 {
+        return;
+    }
+    let radius = dw.min(dh) * 0.5;
+    let cx = dx + dw * 0.5;
+    let cy = dy + dh * 0.5;
+    let rows = dh.round().max(4.0) as i32;
+    let row_h = dh / rows as f32;
+    for row in 0..rows {
+        let y = dy + row as f32 * row_h;
+        let dy_norm = (y + row_h * 0.5 - cy) / radius;
+        let half = (1.0 - dy_norm * dy_norm).max(0.0).sqrt() * radius;
+        if half <= 0.15 {
+            continue;
+        }
+        let x = cx - half;
+        let w = half * 2.0;
+        let src_x = sx + (x - dx) / dw * sw;
+        let src_y = sy + (y - dy) / dh * sh;
+        let src_w = w / dw * sw;
+        let src_h = row_h / dh * sh;
+        let _ = game.native_sprite(
+            batch,
+            sprite,
+            [src_x, src_y, src_w, src_h],
+            [x, y, w, row_h],
+        );
+    }
+}
+
+fn point_in_map_shape(
+    x: f32,
+    y: f32,
+    map_x: f32,
+    map_y: f32,
+    map_w: f32,
+    map_h: f32,
+    circular: bool,
+) -> bool {
+    if circular {
+        let cx = map_x + map_w * 0.5;
+        let cy = map_y + map_h * 0.5;
+        let radius = map_w.min(map_h) * 0.5;
+        let dx = x - cx;
+        let dy = y - cy;
+        dx * dx + dy * dy <= radius * radius
+    } else {
+        x >= map_x && x <= map_x + map_w && y >= map_y && y <= map_y + map_h
+    }
+}
+
 fn draw_mob_pointer(
     game: &crate::game::Game<'_>,
     batch: &mut HudBatch,
@@ -1208,6 +1311,7 @@ fn draw_map_mobs(
     scale_x: f32,
     scale_y: f32,
     radius: f32,
+    circular: bool,
 ) {
     if !st.show_passive_mobs && !st.show_hostile_mobs {
         return;
@@ -1232,7 +1336,7 @@ fn draw_map_mobs(
         }
         let mx = map_x + ((mob.position.x - world_left) as f32) * scale_x;
         let my = map_y + ((mob.position.z - world_top) as f32) * scale_y;
-        if mx < map_x || mx > map_x + map_w || my < map_y || my > map_y + map_h {
+        if !point_in_map_shape(mx, my, map_x, map_y, map_w, map_h, circular) {
             continue;
         }
         let yaw = if mob.yaw.is_finite() { mob.yaw } else { 0.0 };
@@ -1389,6 +1493,7 @@ fn draw_chunk_grid(
     view_w: f32,
     view_h: f32,
     color: u32,
+    circular: bool,
 ) {
     if view_w <= 0.0 || view_h <= 0.0 || map_w <= 0.0 || map_h <= 0.0 {
         return;
@@ -1398,12 +1503,27 @@ fn draw_chunk_grid(
     let scale_x = map_w / view_w;
     let scale_y = map_h / view_h;
     let thickness = if map_w.min(map_h) >= 320.0 { 2.0 } else { 1.0 };
+    let center_x = map_x + map_w * 0.5;
+    let center_y = map_y + map_h * 0.5;
+    let radius = map_w.min(map_h) * 0.5;
 
     let mut chunk_x = (world_left / 16.0).floor() as i32 * 16;
     while (chunk_x as f32) <= world_right {
         let gx = map_x + (chunk_x as f32 - world_left) * scale_x;
         if gx >= map_x && gx < map_x + map_w {
-            game.native_fill(batch, [gx, map_y, thickness, map_h], color);
+            if circular {
+                let dx = gx + thickness * 0.5 - center_x;
+                if dx.abs() < radius {
+                    let half = (radius * radius - dx * dx).sqrt();
+                    let y0 = (center_y - half).max(map_y);
+                    let y1 = (center_y + half).min(map_y + map_h);
+                    if y1 > y0 {
+                        game.native_fill(batch, [gx, y0, thickness, y1 - y0], color);
+                    }
+                }
+            } else {
+                game.native_fill(batch, [gx, map_y, thickness, map_h], color);
+            }
         }
         chunk_x += 16;
     }
@@ -1412,7 +1532,19 @@ fn draw_chunk_grid(
     while (chunk_z as f32) <= world_bottom {
         let gz = map_y + (chunk_z as f32 - world_top) * scale_y;
         if gz >= map_y && gz < map_y + map_h {
-            game.native_fill(batch, [map_x, gz, map_w, thickness], color);
+            if circular {
+                let dy = gz + thickness * 0.5 - center_y;
+                if dy.abs() < radius {
+                    let half = (radius * radius - dy * dy).sqrt();
+                    let x0 = (center_x - half).max(map_x);
+                    let x1 = (center_x + half).min(map_x + map_w);
+                    if x1 > x0 {
+                        game.native_fill(batch, [x0, gz, x1 - x0, thickness], color);
+                    }
+                }
+            } else {
+                game.native_fill(batch, [map_x, gz, map_w, thickness], color);
+            }
         }
         chunk_z += 16;
     }
@@ -1531,6 +1663,20 @@ fn fullmap_view(view: f32, map_w: f32, map_h: f32) -> (f32, f32) {
     (view_w, view_h)
 }
 
+fn hud_map_origin(st: &MinimapState, batch: &HudBatch) -> [f32; 2] {
+    let size = HUD_SIZE;
+    let margin = 8.0;
+    let x = match st.minimap_position {
+        MinimapPosition::TopLeft | MinimapPosition::BottomLeft => margin,
+        MinimapPosition::TopRight => batch.width - size - margin,
+    };
+    let y = match st.minimap_position {
+        MinimapPosition::TopLeft | MinimapPosition::TopRight => margin,
+        MinimapPosition::BottomLeft => (batch.height - size - 22.0).max(margin),
+    };
+    [x, y]
+}
+
 fn draw_hud_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &MinimapState) {
     let Some(map) = st.map.as_ref() else {
         return;
@@ -1542,20 +1688,28 @@ fn draw_hud_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minimap
         return;
     }
     let size = HUD_SIZE;
-    let x = batch.width - size - 8.0;
-    let y = 8.0;
+    let [x, y] = hud_map_origin(st, batch);
+    let circular = st.minimap_shape == MinimapShape::Round;
 
-    game.native_fill(
-        batch,
-        [x - 2.0, y - 2.0, size + 4.0, size + 4.0],
-        0xE6000000,
-    );
-    game.native_fill(
-        batch,
-        [x - 1.0, y - 1.0, size + 2.0, size + 2.0],
-        0xFF8FA3B8,
-    );
-    game.native_fill(batch, [x, y, size, size], 0xFF101820);
+    if circular {
+        let cx = x + size * 0.5;
+        let cy = y + size * 0.5;
+        draw_disc(game, batch, cx, cy, size * 0.5 + 2.0, 0xE6000000);
+        draw_disc(game, batch, cx, cy, size * 0.5 + 1.0, 0xFF8FA3B8);
+        draw_disc(game, batch, cx, cy, size * 0.5, 0xFF101820);
+    } else {
+        game.native_fill(
+            batch,
+            [x - 2.0, y - 2.0, size + 4.0, size + 4.0],
+            0xE6000000,
+        );
+        game.native_fill(
+            batch,
+            [x - 1.0, y - 1.0, size + 2.0, size + 2.0],
+            0xFF8FA3B8,
+        );
+        game.native_fill(batch, [x, y, size, size], 0xFF101820);
+    }
 
     let view = size;
     let max_src = (MAP_PIXELS as f32 - view).max(0.0);
@@ -1563,12 +1717,22 @@ fn draw_hud_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minimap
     let pimg_z = (player.z - map.origin_z as f64) as f32;
     let sx = (pimg_x - view * 0.5).clamp(0.0, max_src);
     let sy = (pimg_z - view * 0.5).clamp(0.0, max_src);
-    let _ = game.native_sprite(
-        batch,
-        MOD_IMAGE_SPRITE,
-        [sx, sy, view, view],
-        [x, y, size, size],
-    );
+    if circular {
+        draw_circular_sprite(
+            game,
+            batch,
+            MOD_IMAGE_SPRITE,
+            [sx, sy, view, view],
+            [x, y, size, size],
+        );
+    } else {
+        let _ = game.native_sprite(
+            batch,
+            MOD_IMAGE_SPRITE,
+            [sx, sy, view, view],
+            [x, y, size, size],
+        );
+    }
     draw_chunk_grid(
         game,
         batch,
@@ -1581,6 +1745,7 @@ fn draw_hud_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minimap
         view,
         view,
         0x66FFFFFF,
+        circular,
     );
     let world_left_hud = map.origin_x as f64 + sx as f64;
     let world_top_hud = map.origin_z as f64 + sy as f64;
@@ -1597,6 +1762,7 @@ fn draw_hud_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minimap
         size / view,
         size / view,
         3.0,
+        circular,
     );
     for mark in st
         .marks
@@ -1605,7 +1771,7 @@ fn draw_hud_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minimap
     {
         let mx = x + ((mark.x - world_left_hud) as f32) * (size / view);
         let my = y + ((mark.z - world_top_hud) as f32) * (size / view);
-        if mx >= x && mx <= x + size && my >= y && my <= y + size {
+        if point_in_map_shape(mx, my, x, y, size, size, circular) {
             draw_map_mark(game, batch, mx, my, 0.7);
         }
     }
@@ -1613,7 +1779,18 @@ fn draw_hud_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minimap
     let marker_y = y + (pimg_z - sy).clamp(0.0, view) * (size / view);
     draw_player_marker(game, batch, marker_x, marker_y, player.yaw, 0.9);
 
-    game.native_text(batch, "N", [x + 3.0, y + 3.0], 0xFFFFFFFF, true);
+    if circular {
+        let n_width = game.native_text_width("N");
+        game.native_text(
+            batch,
+            "N",
+            [x + (size - n_width) * 0.5, y + 2.0],
+            0xFFFFFFFF,
+            true,
+        );
+    } else {
+        game.native_text(batch, "N", [x + 3.0, y + 3.0], 0xFFFFFFFF, true);
+    }
     let coords = format!("{}  {}", player.x.floor() as i32, player.z.floor() as i32);
     let text_width = game.native_text_width(&coords);
     game.native_text(
@@ -1643,10 +1820,47 @@ fn settings_button_rect(h: f32) -> [f32; 4] {
 fn settings_input_rect(panel_x: f32, panel_y: f32, panel_w: f32, row: usize) -> [f32; 4] {
     [
         panel_x + panel_w - 86.0,
-        panel_y + 38.0 + row as f32 * 34.0,
+        panel_y + 36.0 + row as f32 * 34.0,
         72.0,
         24.0,
     ]
+}
+
+fn settings_position_button_rects(panel_x: f32, panel_y: f32, panel_w: f32) -> [[f32; 4]; 3] {
+    let inner_x = panel_x + 14.0;
+    let inner_w = (panel_w - 28.0).max(1.0);
+    let gap = 6.0;
+    let button_w = ((inner_w - gap * 2.0) / 3.0).max(1.0);
+    let y = panel_y + 174.0;
+    [
+        [inner_x, y, button_w, 22.0],
+        [inner_x + button_w + gap, y, button_w, 22.0],
+        [inner_x + (button_w + gap) * 2.0, y, button_w, 22.0],
+    ]
+}
+
+fn settings_shape_button_rects(panel_x: f32, panel_y: f32, panel_w: f32) -> [[f32; 4]; 2] {
+    let inner_x = panel_x + 14.0;
+    let inner_w = (panel_w - 28.0).max(1.0);
+    let gap = 6.0;
+    let button_w = ((inner_w - gap) / 2.0).max(1.0);
+    let y = panel_y + 220.0;
+    [
+        [inner_x, y, button_w, 22.0],
+        [inner_x + button_w + gap, y, button_w, 22.0],
+    ]
+}
+
+fn settings_panel_rect(map_x: f32, map_y: f32, map_w: f32, map_h: f32) -> [f32; 4] {
+    let panel_w = (map_w * 0.5)
+        .clamp(360.0, 520.0)
+        .min((map_w - 24.0).max(160.0));
+    let panel_h = (map_h * 0.78)
+        .clamp(270.0, 290.0)
+        .min((map_h - 24.0).max(160.0));
+    let px = map_x + (map_w - panel_w) * 0.5;
+    let py = map_y + (map_h - panel_h) * 0.5;
+    [px, py, panel_w, panel_h]
 }
 
 fn marks_panel_rect(map_x: f32, map_y: f32, map_w: f32, map_h: f32) -> [f32; 4] {
@@ -1883,6 +2097,48 @@ fn draw_marks_panel(
     }
 }
 
+fn draw_settings_toggle(
+    game: &crate::game::Game<'_>,
+    batch: &mut HudBatch,
+    rect: [f32; 4],
+    label: &str,
+    cursor: [f32; 2],
+    active: bool,
+) {
+    let hovered = point_in_rect(cursor, rect);
+    let border = if active {
+        0xFF5DA9E9
+    } else if hovered {
+        0xFF718096
+    } else {
+        0xFF3E4A57
+    };
+    game.native_fill(
+        batch,
+        [rect[0] - 1.0, rect[1] - 1.0, rect[2] + 2.0, rect[3] + 2.0],
+        border,
+    );
+    let fill = if active {
+        0xFF2D5A8C
+    } else if hovered {
+        0xFF26303C
+    } else {
+        0xFF1A212A
+    };
+    game.native_fill(batch, rect, fill);
+    let tw = game.native_text_width(label);
+    game.native_text(
+        batch,
+        label,
+        [
+            rect[0] + (rect[2] - tw) * 0.5,
+            rect[1] + (rect[3] - 8.0) * 0.5,
+        ],
+        if active { 0xFFFFFFFF } else { 0xFFD0D8E0 },
+        false,
+    );
+}
+
 fn draw_settings_panel(
     game: &crate::game::Game<'_>,
     batch: &mut HudBatch,
@@ -1892,7 +2148,7 @@ fn draw_settings_panel(
     map_w: f32,
     map_h: f32,
 ) {
-    let [px, py, panel_w, panel_h] = marks_panel_rect(map_x, map_y, map_w, map_h);
+    let [px, py, panel_w, panel_h] = settings_panel_rect(map_x, map_y, map_w, map_h);
 
     game.native_fill(batch, [px + 4.0, py + 4.0, panel_w, panel_h], 0x66000000);
     game.native_fill(batch, [px, py, panel_w, panel_h], 0xB88FA3B8);
@@ -1977,17 +2233,68 @@ fn draw_settings_panel(
     game.native_text(
         batch,
         SETTINGS_HINT_1,
-        [px + 14.0, py + 112.0],
+        [px + 14.0, py + 104.0],
         0xFFB0BEC5,
         false,
     );
     game.native_text(
         batch,
         SETTINGS_HINT_2,
-        [px + 14.0, py + 130.0],
+        [px + 14.0, py + 118.0],
         0xFFB0BEC5,
         false,
     );
+
+    game.native_fill(
+        batch,
+        [px + 12.0, py + 134.0, panel_w - 24.0, 1.0],
+        0xCC3A4A5C,
+    );
+    game.native_text(
+        batch,
+        SETTINGS_MINIMAP_HEADING,
+        [px + 14.0, py + 142.0],
+        0xFFFFFFFF,
+        true,
+    );
+    game.native_text(
+        batch,
+        SETTINGS_POSITION_LABEL,
+        [px + 14.0, py + 162.0],
+        0xFFB8C7D9,
+        false,
+    );
+    let pos_rects = settings_position_button_rects(px, py, panel_w);
+    let positions = [
+        (MinimapPosition::TopLeft, MINIMAP_POS_TL_LABEL),
+        (MinimapPosition::TopRight, MINIMAP_POS_TR_LABEL),
+        (MinimapPosition::BottomLeft, MINIMAP_POS_BL_LABEL),
+    ];
+    for (rect, (position, label)) in pos_rects.into_iter().zip(positions) {
+        draw_settings_toggle(
+            game,
+            batch,
+            rect,
+            label,
+            cursor,
+            st.minimap_position == position,
+        );
+    }
+    game.native_text(
+        batch,
+        SETTINGS_SHAPE_LABEL,
+        [px + 14.0, py + 208.0],
+        0xFFB8C7D9,
+        false,
+    );
+    let shape_rects = settings_shape_button_rects(px, py, panel_w);
+    let shapes = [
+        (MinimapShape::Round, MINIMAP_SHAPE_ROUND_LABEL),
+        (MinimapShape::Square, MINIMAP_SHAPE_SQUARE_LABEL),
+    ];
+    for (rect, (shape, label)) in shape_rects.into_iter().zip(shapes) {
+        draw_settings_toggle(game, batch, rect, label, cursor, st.minimap_shape == shape);
+    }
 }
 
 fn draw_full_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &MinimapState) {
@@ -2104,6 +2411,7 @@ fn draw_full_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minima
             view_w,
             view_h,
             0x70E6F2FF,
+            false,
         );
         draw_map_mobs(
             game,
@@ -2118,6 +2426,7 @@ fn draw_full_map(game: &crate::game::Game<'_>, batch: &mut HudBatch, st: &Minima
             scale_x,
             scale_y,
             4.2 * pointer_factor,
+            false,
         );
         for mark in st
             .marks
