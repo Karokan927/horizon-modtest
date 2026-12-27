@@ -1,1 +1,3 @@
-{ "parent": "recipes:block/tin_ore" }
+{
+  "parent": "recipes:block/tin_ore"
+}

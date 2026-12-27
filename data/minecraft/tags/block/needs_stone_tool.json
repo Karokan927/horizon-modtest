@@ -1,6 +1,12 @@
 {
   "values": [
-    "recipes:tin_ore",
-    "recipes:zinc_ore"
+    "recipes:zinc_ore",
+    "recipes:sulfur_ore",
+    "recipes:saltpeter_ore",
+    "recipes:salt_ore",
+    "recipes:amber_ore",
+    "recipes:lead_ore",
+    "recipes:zinc_ore",
+    "recipes:deepslate_graphite_ore"
   ]
 }

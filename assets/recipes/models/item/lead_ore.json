@@ -1,1 +1,3 @@
-{ "parent": "recipes:block/lead_ore" }
+{
+  "parent": "recipes:block/lead_ore"
+}

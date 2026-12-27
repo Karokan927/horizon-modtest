@@ -28,6 +28,12 @@ const MAX_SAVED_MARKS: u32 = 100_000;
 const SETTINGS_FILE_KEY: &str = "minimap.cfg";
 const SETTINGS_SAVE_INTERVAL: Duration = Duration::from_millis(350);
 const CAVE_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+const CAVE_VERTICAL_RADIUS: i32 = 20;
+const CAVE_Y_BAND_STEP: i32 = 4;
+const CAVE_SCAN_BUDGET: Duration = Duration::from_millis(2);
+const CAVE_TILE_FLUSH_INTERVAL: Duration = Duration::from_millis(500);
+const CAVE_SOLID_COLOR: u32 = 0xFF000000;
+const CAVE_OPEN_AIR_COLOR: u32 = 0xFF14181F;
 const CHUNK_PIXELS: usize = 16 * 16;
 const HUD_SIZE: f32 = 96.0;
 const MOD_ID: &str = "recipes";
@@ -157,6 +163,8 @@ struct MapImage {
     pixels: Vec<u8>,
     version: u64,
     tiles_revision: u64,
+    cave: bool,
+    cave_y: i32,
 }
 
 struct MinimapState {
@@ -175,6 +183,20 @@ struct MinimapState {
     sample_pending: VecDeque<[i32; 2]>,
     tiles_changed: bool,
     last_tile_flush: Option<Instant>,
+    cave_tiles: HashMap<String, HashMap<[i32; 2], ChunkTile>>,
+    cave_revision: u64,
+    cave_band_y: Option<i32>,
+    cave_pending: VecDeque<[i32; 2]>,
+    cave_snapshot: Option<crate::mod_api::NativeClientChunks>,
+    cave_dimension: String,
+    cave_from: [i32; 2],
+    cave_to: [i32; 2],
+    cave_last_sample: Option<Instant>,
+    cave_last_sample_pos: (i32, i32),
+    cave_last_work: Option<Instant>,
+    cave_tiles_changed: bool,
+    cave_last_flush: Option<Instant>,
+    cave_mode_served: bool,
     fullmap_open: bool,
     view_blocks: f32,
     pan_x: f64,
@@ -228,6 +250,20 @@ impl Default for MinimapState {
             sample_pending: VecDeque::new(),
             tiles_changed: false,
             last_tile_flush: None,
+            cave_tiles: HashMap::new(),
+            cave_revision: 0,
+            cave_band_y: None,
+            cave_pending: VecDeque::new(),
+            cave_snapshot: None,
+            cave_dimension: String::new(),
+            cave_from: [0, 0],
+            cave_to: [0, 0],
+            cave_last_sample: None,
+            cave_last_sample_pos: (0, 0),
+            cave_last_work: None,
+            cave_tiles_changed: false,
+            cave_last_flush: None,
+            cave_mode_served: false,
             fullmap_open: false,
             view_blocks: DEFAULT_VIEW_BLOCKS,
             pan_x: 0.0,
@@ -438,6 +474,20 @@ fn reset_map_ui(st: &mut MinimapState) {
     st.last_settings_save = None;
     st.cave_mode_active = false;
     st.last_cave_check = None;
+    st.cave_tiles.clear();
+    st.cave_revision = 0;
+    st.cave_band_y = None;
+    st.cave_pending.clear();
+    st.cave_snapshot = None;
+    st.cave_dimension.clear();
+    st.cave_from = [0, 0];
+    st.cave_to = [0, 0];
+    st.cave_last_sample = None;
+    st.cave_last_sample_pos = (0, 0);
+    st.cave_last_work = None;
+    st.cave_tiles_changed = false;
+    st.cave_last_flush = None;
+    st.cave_mode_served = false;
 }
 
 fn clear_world_state(st: &mut MinimapState) {
@@ -1882,6 +1932,8 @@ fn build_map(
         pixels,
         version: NEXT_VERSION.fetch_add(1, Ordering::Relaxed),
         tiles_revision,
+        cave: false,
+        cave_y: 0,
     }
 }
 

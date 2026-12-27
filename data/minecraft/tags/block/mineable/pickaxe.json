@@ -2,6 +2,20 @@
   "values": [
     "recipes:tin_ore",
     "recipes:zinc_ore",
-    "recipes:lead_ore"
+    "recipes:lead_ore",
+    "recipes:sulfur_ore",
+    "recipes:saltpeter_ore",
+    "recipes:salt_ore",
+    "recipes:amber_ore",
+    "recipes:deepslate_graphite_ore",
+    "recipes:nickel_ore",
+    "recipes:deepslate_nickel_ore",
+    "recipes:silver_ore",
+    "recipes:deepslate_silver_ore",
+    "recipes:deepslate_ruby_ore",
+    "recipes:deepslate_sapphire_ore",
+    "recipes:deepslate_titanium_ore",
+    "recipes:deepslate_platinum_ore",
+    "recipes:deepslate_tungsten_ore"
   ]
 }

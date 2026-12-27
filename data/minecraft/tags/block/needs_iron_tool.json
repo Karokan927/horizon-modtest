@@ -1,5 +1,10 @@
 {
   "values": [
-    "recipes:lead_ore"
+    "recipes:lead_ore",
+    "recipes:tin_ore",
+    "recipes:nickel_ore",
+    "recipes:deepslate_nickel_ore",
+    "recipes:silver_ore",
+    "recipes:deepslate_silver_ore"
   ]
 }

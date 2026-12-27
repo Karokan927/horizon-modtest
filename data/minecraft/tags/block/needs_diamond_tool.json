@@ -1,0 +1,9 @@
+{
+    "values": [
+        "recipes:deepslate_ruby_ore",
+        "recipes:deepslate_sapphire_ore",
+        "recipes:deepslate_titanium_ore",
+        "recipes:deepslate_platinum_ore",
+        "recipes:deepslate_tungsten_ore"
+    ]
+}

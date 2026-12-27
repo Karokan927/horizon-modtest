@@ -1,1 +1,3 @@
-{ "parent": "recipes:block/zinc_ore" }
+{
+  "parent": "recipes:block/zinc_ore"
+}

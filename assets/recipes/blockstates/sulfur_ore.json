@@ -1,0 +1,5 @@
+{
+  "variants": {
+    "": { "model": "recipes:block/sulfur_ore" }
+  }
+}

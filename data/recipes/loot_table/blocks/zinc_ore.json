@@ -2,14 +2,10 @@
   "type": "minecraft:block",
   "pools": [
     {
+      "rolls": 1,
       "entries": [
-        {
-          "type": "minecraft:item",
-          "name": "recipes:zinc_ore"
-        }
-      ],
-      "rolls": 1
+        { "type": "minecraft:item", "name": "recipes:zinc_ore" }
+      ]
     }
-  ],
-  "random_sequence": "recipes:blocks/zinc_ore"
+  ]
 }
