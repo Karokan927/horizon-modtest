@@ -1,5 +1,5 @@
 use horizon_client::hud::HudBatch;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,6 +16,9 @@ const SAMPLE_RADIUS: i32 = 512;
 const MAP_RECENTER_DISTANCE: i32 = 128;
 const MAP_REBUILD_DISTANCE: i32 = 64;
 const MAP_REBUILD_INTERVAL: Duration = Duration::from_secs(5);
+const SAMPLE_SCAN_BUDGET: Duration = Duration::from_millis(1);
+const SAMPLE_SCAN_COOLDOWN: Duration = Duration::from_millis(8);
+const MAP_TILE_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 const MAP_DIR_NAME: &str = "recipes";
 const MAP_FILE_NAME: &str = "minimap.bin";
 const MAP_FILE_MAGIC: &[u8; 8] = b"RCPMAP01";
@@ -129,6 +132,14 @@ struct MinimapState {
     map_path: Option<PathBuf>,
     last_sample: Option<Instant>,
     last_sample_pos: (i32, i32),
+    last_sample_work: Option<Instant>,
+    sample_snapshot: Option<crate::mod_api::NativeClientChunks>,
+    sample_dimension: String,
+    sample_from: [i32; 2],
+    sample_to: [i32; 2],
+    sample_pending: VecDeque<[i32; 2]>,
+    tiles_changed: bool,
+    last_tile_flush: Option<Instant>,
     fullmap_open: bool,
     view_blocks: f32,
     pan_x: f64,
@@ -162,6 +173,14 @@ impl Default for MinimapState {
             map_path: None,
             last_sample: None,
             last_sample_pos: (0, 0),
+            last_sample_work: None,
+            sample_snapshot: None,
+            sample_dimension: String::new(),
+            sample_from: [0, 0],
+            sample_to: [0, 0],
+            sample_pending: VecDeque::new(),
+            tiles_changed: false,
+            last_tile_flush: None,
             fullmap_open: false,
             view_blocks: DEFAULT_VIEW_BLOCKS,
             pan_x: 0.0,
@@ -217,6 +236,16 @@ fn reset_map_ui(st: &mut MinimapState) {
     st.context_menu = None;
     st.drag_suppressed = false;
     st.slider_dragging = false;
+    st.last_sample = None;
+    st.last_sample_pos = (0, 0);
+    st.last_sample_work = None;
+    st.sample_snapshot = None;
+    st.sample_dimension.clear();
+    st.sample_from = [0, 0];
+    st.sample_to = [0, 0];
+    st.sample_pending.clear();
+    st.tiles_changed = false;
+    st.last_tile_flush = None;
 }
 
 fn clear_world_state(st: &mut MinimapState) {
@@ -225,8 +254,6 @@ fn clear_world_state(st: &mut MinimapState) {
     st.tiles_revision = 0;
     st.cache_dirty = false;
     st.map_path = None;
-    st.last_sample = None;
-    st.last_sample_pos = (0, 0);
 }
 
 pub fn on_world_lifecycle(game: &mut crate::game::Game<'_>, phase: crate::mod_api::WorldPhase) {
@@ -880,98 +907,164 @@ fn parse_map_cache(bytes: &[u8]) -> Option<HashMap<String, HashMap<[i32; 2], Chu
     Some(dimensions)
 }
 
-fn sample_loaded_chunks(
+fn start_sample_scan(
     game: &crate::game::Game<'_>,
     st: &mut MinimapState,
-    center_x: i32,
-    center_z: i32,
+    px: i32,
+    pz: i32,
     dimension: &str,
 ) -> bool {
-    let from = [
-        (center_x - SAMPLE_RADIUS) >> 4,
-        (center_z - SAMPLE_RADIUS) >> 4,
-    ];
-    let to = [
-        (center_x + SAMPLE_RADIUS) >> 4,
-        (center_z + SAMPLE_RADIUS) >> 4,
-    ];
-    let Ok(chunks) = game.native_client_chunks(from, to) else {
+    let from = [((px - SAMPLE_RADIUS) >> 4), ((pz - SAMPLE_RADIUS) >> 4)];
+    let to = [((px + SAMPLE_RADIUS) >> 4), ((pz + SAMPLE_RADIUS) >> 4)];
+    let Ok(snapshot) = game.native_client_chunks(from, to) else {
+        st.sample_dimension.clear();
+        st.sample_dimension.push_str(dimension);
         return false;
     };
-    let biomes = game.native_client_biomes();
+    let old_snapshot = st.sample_snapshot.take();
+    let old_dimension = std::mem::take(&mut st.sample_dimension);
+    let old_from = st.sample_from;
+    let old_to = st.sample_to;
+    let mut pending = VecDeque::new();
+    if let (Some(old), true) = (old_snapshot, old_dimension == dimension) {
+        // Only chunks whose client state changed since the last snapshot need a
+        // full 16x16 resample; the snapshot shares chunk allocations with the
+        // world, so this diff is just pointer comparisons.
+        for coord in game.native_client_chunks_changed(&old) {
+            if coord[0] < from[0] || coord[0] > to[0] || coord[1] < from[1] || coord[1] > to[1] {
+                continue;
+            }
+            if snapshot.loaded([coord[0] << 4, coord[1] << 4]) {
+                pending.push_back(coord);
+            }
+        }
+        // Moving the sample area can expose loaded chunks outside the old
+        // rectangle; queue only that new part.
+        for cz in from[1]..=to[1] {
+            for cx in from[0]..=to[0] {
+                if cx >= old_from[0] && cx <= old_to[0] && cz >= old_from[1] && cz <= old_to[1] {
+                    continue;
+                }
+                if snapshot.loaded([cx << 4, cz << 4]) {
+                    pending.push_back([cx, cz]);
+                }
+            }
+        }
+    } else {
+        for cz in from[1]..=to[1] {
+            for cx in from[0]..=to[0] {
+                if snapshot.loaded([cx << 4, cz << 4]) {
+                    pending.push_back([cx, cz]);
+                }
+            }
+        }
+    }
+    st.sample_snapshot = Some(snapshot);
+    st.sample_dimension.clear();
+    st.sample_dimension.push_str(dimension);
+    st.sample_from = from;
+    st.sample_to = to;
+    st.sample_pending = pending;
+    true
+}
+
+fn sample_chunk(
+    game: &crate::game::Game<'_>,
+    chunks: &crate::mod_api::NativeClientChunks,
+    biomes: Option<&crate::mod_api::NativeClientBiomes>,
+    cx: i32,
+    cz: i32,
+) -> Option<ChunkTile> {
+    let base_x = cx << 4;
+    let base_z = cz << 4;
+    if !chunks.loaded([base_x, base_z]) {
+        return None;
+    }
     let height = chunks.height();
     let min_y = height.start;
     let max_y = height.end - 1;
     if min_y > max_y {
-        return false;
+        return None;
     }
-    let air = chunks.block([center_x, height.end, center_z]);
-    let mut changed = false;
-    let dim_chunks = st.tiles.entry(dimension.to_string()).or_default();
-    for cz in from[1]..=to[1] {
-        for cx in from[0]..=to[0] {
-            let base_x = cx << 4;
-            let base_z = cz << 4;
-            if !chunks.loaded([base_x, base_z]) {
-                continue;
-            }
-            let mut tile = ChunkTile::empty();
-            for lz in 0..16 {
-                let wz = base_z + lz as i32;
-                for lx in 0..16 {
-                    let wx = base_x + lx as i32;
-                    if !chunks.loaded([wx, wz]) {
-                        continue;
-                    }
-                    let top = (chunks.section_top([wx, wz]) - 1).clamp(min_y, max_y);
-                    let mut chosen: Option<(i32, u32)> = None;
-                    let mut wy = top;
-                    while wy >= min_y {
-                        let block = chunks.block([wx, wy, wz]);
-                        if block != air {
-                            if let Some((id, base)) = game.native_block_map_color(block) {
-                                if id != 0 {
-                                    let rgb = if matches!(id, 1 | 7 | 12) {
-                                        let tint = chunks.biome([wx, wy, wz]).and_then(|biome| {
-                                            biomes
-                                                .as_ref()
-                                                .map(|table| (biome, table.colors(biome, [wx, wz])))
-                                        });
-                                        match (id, tint) {
-                                            (1, Some((_, colors))) => colors.grass,
-                                            (7, Some((_, colors))) => colors.foliage,
-                                            (12, Some((_, colors))) => colors.water,
-                                            _ => base,
-                                        }
-                                    } else {
-                                        base
-                                    };
-                                    chosen = Some((wy, rgb));
-                                    break;
+    let air = chunks.block([base_x, height.end, base_z]);
+    let mut tile = ChunkTile::empty();
+    for lz in 0..16 {
+        let wz = base_z + lz as i32;
+        for lx in 0..16 {
+            let wx = base_x + lx as i32;
+            let top = (chunks.section_top([wx, wz]) - 1).clamp(min_y, max_y);
+            let mut chosen: Option<(i32, u32)> = None;
+            let mut wy = top;
+            while wy >= min_y {
+                let block = chunks.block([wx, wy, wz]);
+                if block != air {
+                    if let Some((id, base)) = game.native_block_map_color(block) {
+                        if id != 0 {
+                            let rgb = if matches!(id, 1 | 7 | 12) {
+                                let tint = chunks.biome([wx, wy, wz]).and_then(|biome| {
+                                    biomes.map(|table| (biome, table.colors(biome, [wx, wz])))
+                                });
+                                match (id, tint) {
+                                    (1, Some((_, colors))) => colors.grass,
+                                    (7, Some((_, colors))) => colors.foliage,
+                                    (12, Some((_, colors))) => colors.water,
+                                    _ => base,
                                 }
-                            }
+                            } else {
+                                base
+                            };
+                            chosen = Some((wy, rgb));
+                            break;
                         }
-                        wy -= 1;
-                    }
-                    if let Some((wy, rgb)) = chosen {
-                        let idx = lz * 16 + lx;
-                        tile.colors[idx] = 0xFF00_0000 | (rgb & 0x00FF_FFFF);
-                        tile.heights[idx] = wy.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
                     }
                 }
+                wy -= 1;
             }
-            let same = dim_chunks.get(&[cx, cz]).map_or(false, |old| *old == tile);
-            if !same {
-                dim_chunks.insert([cx, cz], tile);
-                changed = true;
+            if let Some((wy, rgb)) = chosen {
+                let idx = lz * 16 + lx;
+                tile.colors[idx] = 0xFF00_0000 | (rgb & 0x00FF_FFFF);
+                tile.heights[idx] = wy.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            }
+        }
+    }
+    Some(tile)
+}
+
+fn advance_sample_scan(game: &crate::game::Game<'_>, st: &mut MinimapState) {
+    if st.sample_pending.is_empty() {
+        return;
+    }
+    let Some(chunks) = st.sample_snapshot.take() else {
+        st.sample_pending.clear();
+        return;
+    };
+    let mut pending = std::mem::take(&mut st.sample_pending);
+    let dimension = std::mem::take(&mut st.sample_dimension);
+    let biomes = game.native_client_biomes();
+    let started = Instant::now();
+    let mut changed = false;
+    {
+        let dim_chunks = st.tiles.entry(dimension.clone()).or_default();
+        while let Some(coord) = pending.pop_front() {
+            if let Some(tile) = sample_chunk(game, &chunks, biomes.as_ref(), coord[0], coord[1]) {
+                let same = dim_chunks.get(&coord).map_or(false, |old| *old == tile);
+                if !same {
+                    dim_chunks.insert(coord, tile);
+                    changed = true;
+                }
+            }
+            if started.elapsed() >= SAMPLE_SCAN_BUDGET {
+                break;
             }
         }
     }
     if changed {
-        st.tiles_revision = st.tiles_revision.wrapping_add(1);
+        st.tiles_changed = true;
         st.cache_dirty = true;
     }
-    changed
+    st.sample_snapshot = Some(chunks);
+    st.sample_dimension = dimension;
+    st.sample_pending = pending;
 }
 
 fn ensure_map(game: &crate::game::Game<'_>, st: &mut MinimapState) {
@@ -981,18 +1074,37 @@ fn ensure_map(game: &crate::game::Game<'_>, st: &mut MinimapState) {
     let px = player.x.floor() as i32;
     let pz = player.z.floor() as i32;
     let now = Instant::now();
-    let sample_due = match st.last_sample {
-        None => true,
-        Some(last) => {
-            now.duration_since(last) >= MAP_REBUILD_INTERVAL
-                || (st.last_sample_pos.0 - px).abs() > MAP_REBUILD_DISTANCE
-                || (st.last_sample_pos.1 - pz).abs() > MAP_REBUILD_DISTANCE
-        }
-    };
+    let sample_due = st.sample_pending.is_empty()
+        && (st.sample_dimension != player.dimension
+            || match st.last_sample {
+                None => true,
+                Some(last) => {
+                    now.duration_since(last) >= MAP_REBUILD_INTERVAL
+                        || (st.last_sample_pos.0 - px).abs() > MAP_REBUILD_DISTANCE
+                        || (st.last_sample_pos.1 - pz).abs() > MAP_REBUILD_DISTANCE
+                }
+            });
     if sample_due {
-        sample_loaded_chunks(game, st, px, pz, player.dimension);
+        start_sample_scan(game, st, px, pz, player.dimension);
         st.last_sample = Some(now);
         st.last_sample_pos = (px, pz);
+    }
+    // Spread chunk resampling over frames instead of scanning the whole
+    // radius in one tick (which caused periodic FPS drops).
+    let work_due = st.last_sample_work.map_or(true, |last| {
+        now.duration_since(last) >= SAMPLE_SCAN_COOLDOWN
+    });
+    if !st.sample_pending.is_empty() && work_due {
+        st.last_sample_work = Some(now);
+        advance_sample_scan(game, st);
+    }
+    let flush_due = st.last_tile_flush.map_or(true, |last| {
+        now.duration_since(last) >= MAP_TILE_FLUSH_INTERVAL
+    });
+    if st.tiles_changed && (st.map.is_none() || st.sample_pending.is_empty() || flush_due) {
+        st.tiles_revision = st.tiles_revision.wrapping_add(1);
+        st.tiles_changed = false;
+        st.last_tile_flush = Some(now);
     }
     let (target_x_f, target_z_f) = if game.native_mod_screen() == Some(MOD_ID) {
         (player.x + st.pan_x, player.z + st.pan_z)
@@ -1021,6 +1133,9 @@ fn ensure_map(game: &crate::game::Game<'_>, st: &mut MinimapState) {
         st.tiles_revision,
     );
     st.map = Some(map);
+    if st.last_tile_flush.is_none() {
+        st.last_tile_flush = Some(now);
+    }
 }
 
 fn ensure_uploaded(game: &mut crate::game::Game<'_>, st: &mut MinimapState) {
