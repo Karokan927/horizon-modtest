@@ -45,7 +45,7 @@ const SETTINGS_HINT_2: &str = "Мобы сверх лимита не рисую�
 const MARK_FIND_LABEL: &str = "Найти";
 const MARK_TELEPORT_LABEL: &str = "Телепорт";
 const MARK_DELETE_LABEL: &str = "Удалить";
-const CHEATS_DISABLED_TOOLTIP: &str = "В мире отключены читы (использование команд)";
+const CHEATS_DISABLED_TOOLTIP: &str = "Телепорт недоступен: нужны читы или права оператора";
 const MOB_PASSIVE_LABEL: &str = "Мирные";
 const MOB_HOSTILE_LABEL: &str = "Враждебные";
 const MOB_PASSIVE_COLOR: u32 = 0xFF2ECC40;
@@ -166,6 +166,14 @@ static NEXT_VERSION: AtomicU64 = AtomicU64::new(1);
 
 fn state() -> MutexGuard<'static, MinimapState> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Permission level the window's client was told it has. The server sends the
+/// local player's level (0..=4) as an entity event; singleplayer's owner gets 4
+/// while the world allows commands. `game.allow_commands()` reads the server's
+/// `level.allow_commands`, which the window's copy does not hold.
+fn can_use_commands(game: &crate::game::Game<'_>) -> bool {
+    game.ui.registries.permission >= 2
 }
 
 fn reset_map_ui(st: &mut MinimapState) {
@@ -577,7 +585,7 @@ pub fn on_screen_press(
                         st.pan_x = mark.x - player.x;
                         st.pan_z = mark.z - player.z;
                     } else if let Some(idx) = teleport_idx {
-                        if game.allow_commands() {
+                        if can_use_commands(game) {
                             let mark = st.marks[idx];
                             let surface_y = mark.surface_y.or_else(|| {
                                 surface_y_at(game, mark.x.floor() as i32, mark.z.floor() as i32)
@@ -1793,7 +1801,7 @@ fn draw_marks_panel(
     }
 
     let cursor = game.native_cursor();
-    let cheats_enabled = game.allow_commands();
+    let teleport_enabled = can_use_commands(game);
     let mut disabled_tooltip: Option<[f32; 4]> = None;
     for (i, mark) in marks.iter().take(max_rows).enumerate() {
         let row_y = marks_row_y(py, i);
@@ -1821,9 +1829,9 @@ fn draw_marks_panel(
             MARK_TELEPORT_LABEL,
             cursor,
             0xFF2D6A4A,
-            cheats_enabled,
+            teleport_enabled,
         );
-        if !cheats_enabled && point_in_rect(cursor, teleport_rect) {
+        if !teleport_enabled && point_in_rect(cursor, teleport_rect) {
             disabled_tooltip = Some(teleport_rect);
         }
         draw_small_button(
