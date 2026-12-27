@@ -4,7 +4,9 @@
     "auto": true,
     "prune": true
   },
-  "instructions": ["AGENTS.md"],
+  "instructions": [
+    "AGENTS.md"
+  ],
   "permission": {
     "bash": {
       "cargo *": "deny",
@@ -58,8 +60,26 @@
           "tools": true
         }
       }
+    },
+    "gemini-web": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Gemini Web2API",
+      "options": {
+        "baseURL": "http://127.0.0.1:8081/v1",
+        "apiKey": "sk-gemini"
+      },
+      "models": {
+        "gemini-3.6-flash": {
+          "name": "Gemini 3.6 Flash",
+          "tools": true
+        },
+        "gemini-3.5-flash-lite": {
+          "name": "Gemini 3.5 Flash-Lite",
+          "tools": true
+        }
+      }
     }
   },
-  "model": "ai-bridge/bridge-auto",
-  "small_model": "ai-bridge/bridge-auto"
+  "model": "gemiini-web/gemini-3.6-flash",
+  "small_model": "gemini-web/gemini-3.5-flash-lite"
 }
