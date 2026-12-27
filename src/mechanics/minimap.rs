@@ -22,6 +22,8 @@ const MAP_TILE_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 const MAP_DIR_NAME: &str = "recipes";
 const MAP_FILE_NAME: &str = "minimap.bin";
 const MAP_FILE_MAGIC: &[u8; 8] = b"RCPMAP01";
+const SETTINGS_FILE_KEY: &str = "minimap.cfg";
+const SETTINGS_SAVE_INTERVAL: Duration = Duration::from_millis(350);
 const CHUNK_PIXELS: usize = 16 * 16;
 const HUD_SIZE: f32 = 96.0;
 const MOD_ID: &str = "recipes";
@@ -192,6 +194,8 @@ struct MinimapState {
     slider_dragging: bool,
     minimap_position: MinimapPosition,
     minimap_shape: MinimapShape,
+    settings_dirty: bool,
+    last_settings_save: Option<Instant>,
     uploaded_version: u64,
 }
 
@@ -239,6 +243,8 @@ impl Default for MinimapState {
             slider_dragging: false,
             minimap_position: MinimapPosition::TopRight,
             minimap_shape: MinimapShape::Square,
+            settings_dirty: false,
+            last_settings_save: None,
             uploaded_version: 0,
         }
     }
@@ -258,6 +264,131 @@ fn state() -> MutexGuard<'static, MinimapState> {
 /// `level.allow_commands`, which the window's copy does not hold.
 fn can_use_commands(game: &crate::game::Game<'_>) -> bool {
     game.ui.registries.permission >= 2
+}
+
+fn position_key(position: MinimapPosition) -> &'static str {
+    match position {
+        MinimapPosition::TopLeft => "topleft",
+        MinimapPosition::TopRight => "topright",
+        MinimapPosition::BottomLeft => "bottomleft",
+    }
+}
+
+fn shape_key(shape: MinimapShape) -> &'static str {
+    match shape {
+        MinimapShape::Round => "round",
+        MinimapShape::Square => "square",
+    }
+}
+
+fn serialize_map_settings(st: &MinimapState) -> String {
+    format!(
+        "version=1\nposition={}\nshape={}\npassive_limit={}\nhostile_limit={}\nshow_passive={}\nshow_hostile={}\nhue={:.4}\ntint_strength={:.4}\nview_blocks={:.4}\n",
+        position_key(st.minimap_position),
+        shape_key(st.minimap_shape),
+        st.passive_mob_limit.min(MAX_MOB_LIMIT),
+        st.hostile_mob_limit.min(MAX_MOB_LIMIT),
+        if st.show_passive_mobs { 1 } else { 0 },
+        if st.show_hostile_mobs { 1 } else { 0 },
+        st.button_hue,
+        st.button_tint_strength,
+        st.view_blocks,
+    )
+}
+
+fn apply_map_settings(st: &mut MinimapState, text: &str) {
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "position" => match value {
+                "topleft" => st.minimap_position = MinimapPosition::TopLeft,
+                "topright" => st.minimap_position = MinimapPosition::TopRight,
+                "bottomleft" => st.minimap_position = MinimapPosition::BottomLeft,
+                _ => {}
+            },
+            "shape" => match value {
+                "round" => st.minimap_shape = MinimapShape::Round,
+                "square" => st.minimap_shape = MinimapShape::Square,
+                _ => {}
+            },
+            "passive_limit" => {
+                if let Ok(limit) = value.parse::<usize>() {
+                    let limit = limit.min(MAX_MOB_LIMIT);
+                    st.passive_mob_limit = limit;
+                    st.passive_mob_input = limit.to_string();
+                }
+            }
+            "hostile_limit" => {
+                if let Ok(limit) = value.parse::<usize>() {
+                    let limit = limit.min(MAX_MOB_LIMIT);
+                    st.hostile_mob_limit = limit;
+                    st.hostile_mob_input = limit.to_string();
+                }
+            }
+            "show_passive" => {
+                if matches!(value, "0" | "1") {
+                    st.show_passive_mobs = value == "1";
+                }
+            }
+            "show_hostile" => {
+                if matches!(value, "0" | "1") {
+                    st.show_hostile_mobs = value == "1";
+                }
+            }
+            "hue" => {
+                if let Ok(hue) = value.parse::<f32>() {
+                    if hue.is_finite() {
+                        st.button_hue = hue.rem_euclid(CUSTOMIZE_HUE_MAX);
+                    }
+                }
+            }
+            "tint_strength" => {
+                if let Ok(strength) = value.parse::<f32>() {
+                    if strength.is_finite() {
+                        st.button_tint_strength = strength.clamp(0.0, 100.0);
+                    }
+                }
+            }
+            "view_blocks" => {
+                if let Ok(view) = value.parse::<f32>() {
+                    if view.is_finite() {
+                        st.view_blocks = clamp_view_blocks(view);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn save_map_settings(game: &crate::game::Game<'_>, st: &mut MinimapState) {
+    let text = serialize_map_settings(st);
+    game.native_set_setting(MOD_ID, SETTINGS_FILE_KEY, &text);
+    st.settings_dirty = false;
+    st.last_settings_save = Some(Instant::now());
+}
+
+fn load_map_settings(game: &crate::game::Game<'_>, st: &mut MinimapState) {
+    if let Some(text) = game.native_setting(MOD_ID, SETTINGS_FILE_KEY) {
+        apply_map_settings(st, &text);
+    }
+    st.settings_dirty = false;
+    st.last_settings_save = None;
+}
+
+fn flush_map_settings(game: &crate::game::Game<'_>, st: &mut MinimapState) {
+    if !st.settings_dirty {
+        return;
+    }
+    let due = st
+        .last_settings_save
+        .map_or(true, |last| last.elapsed() >= SETTINGS_SAVE_INTERVAL);
+    if due {
+        save_map_settings(game, st);
+    }
 }
 
 fn reset_map_ui(st: &mut MinimapState) {
@@ -289,6 +420,7 @@ fn reset_map_ui(st: &mut MinimapState) {
     st.sample_pending.clear();
     st.tiles_changed = false;
     st.last_tile_flush = None;
+    st.last_settings_save = None;
 }
 
 fn clear_world_state(st: &mut MinimapState) {
@@ -311,6 +443,7 @@ pub fn on_world_lifecycle(game: &mut crate::game::Game<'_>, phase: crate::mod_ap
         };
         let mut st = state();
         reset_map_ui(&mut st);
+        load_map_settings(game, &mut st);
         st.tiles_revision = if tiles.is_empty() { 0 } else { 1 };
         st.tiles = tiles;
         st.cache_dirty = false;
@@ -332,6 +465,7 @@ pub fn on_world_lifecycle(game: &mut crate::game::Game<'_>, phase: crate::mod_ap
                 }
             }
         }
+        save_map_settings(game, &mut st);
         clear_world_state(&mut st);
         return;
     }
@@ -341,6 +475,9 @@ pub fn on_world_lifecycle(game: &mut crate::game::Game<'_>, phase: crate::mod_ap
 
 pub fn on_world_save(game: &crate::game::Game<'_>) {
     let mut st = state();
+    if st.settings_dirty {
+        save_map_settings(game, &mut st);
+    }
     if !st.cache_dirty {
         return;
     }
@@ -427,7 +564,6 @@ pub fn on_key(game: &mut crate::game::Game<'_>, key: &str, pressed: bool) {
     ensure_uploaded(game, &mut st);
     if game.native_mod_screen_open(MOD_ID) {
         st.fullmap_open = true;
-        st.view_blocks = DEFAULT_VIEW_BLOCKS;
         st.pan_x = 0.0;
         st.pan_z = 0.0;
         st.marks_panel_open = false;
@@ -469,6 +605,7 @@ fn edit_active_mob_limit_digit(st: &mut MinimapState, digit: u8) {
                 st.passive_mob_input = candidate;
                 st.passive_mob_limit = value;
             }
+            st.settings_dirty = true;
         }
     }
 }
@@ -492,6 +629,7 @@ fn edit_active_mob_limit_backspace(st: &mut MinimapState) {
         st.passive_mob_input = text;
         st.passive_mob_limit = value;
     }
+    st.settings_dirty = true;
 }
 
 fn edit_mark_draft_backspace(st: &mut MinimapState) {
@@ -625,6 +763,7 @@ pub fn on_tick(game: &mut crate::game::Game<'_>) {
         game.native_mod_screen_close(MOD_ID);
         return;
     }
+    flush_map_settings(game, &mut st);
     if game.native_mod_screen() != Some(MOD_ID) {
         st.context_menu = None;
         st.mark_draft = None;
@@ -647,6 +786,7 @@ pub fn on_wheel(game: &mut crate::game::Game<'_>, steps: f32, claimed: &mut bool
         return;
     }
     apply_zoom_steps(&mut st.view_blocks, steps);
+    st.settings_dirty = true;
     *claimed = true;
 }
 
@@ -664,6 +804,7 @@ pub fn on_screen_scroll(game: &crate::game::Game<'_>, scroll: [f64; 2], canceled
         return;
     }
     apply_zoom_steps(&mut st.view_blocks, dy as f32);
+    st.settings_dirty = true;
     st.context_menu = None;
     *canceled = true;
 }
@@ -765,6 +906,7 @@ pub fn on_screen_press(
         }
         if zoom_slider_hit([mx, my], h) {
             st.view_blocks = zoom_slider_view(my, map_y, map_h);
+            st.settings_dirty = true;
             st.slider_dragging = true;
             st.drag_suppressed = true;
             st.context_menu = None;
@@ -774,6 +916,7 @@ pub fn on_screen_press(
         let (passive_btn, hostile_btn) = mob_toggle_rects(game, w);
         if point_in_rect([mx, my], passive_btn) {
             st.show_passive_mobs = !st.show_passive_mobs;
+            st.settings_dirty = true;
             st.context_menu = None;
             st.drag_suppressed = true;
             *canceled = true;
@@ -781,6 +924,7 @@ pub fn on_screen_press(
         }
         if point_in_rect([mx, my], hostile_btn) {
             st.show_hostile_mobs = !st.show_hostile_mobs;
+            st.settings_dirty = true;
             st.context_menu = None;
             st.drag_suppressed = true;
             *canceled = true;
@@ -833,15 +977,17 @@ pub fn on_screen_press(
                     MinimapPosition::BottomLeft,
                 ];
                 for (rect, position) in pos_rects.into_iter().zip(positions) {
-                    if point_in_rect([mx, my], rect) {
+                    if point_in_rect([mx, my], rect) && st.minimap_position != position {
                         st.minimap_position = position;
+                        st.settings_dirty = true;
                     }
                 }
                 let shape_rects = settings_shape_button_rects(panel[0], panel[1], panel[2]);
                 let shapes = [MinimapShape::Round, MinimapShape::Square];
                 for (rect, shape) in shape_rects.into_iter().zip(shapes) {
-                    if point_in_rect([mx, my], rect) {
+                    if point_in_rect([mx, my], rect) && st.minimap_shape != shape {
                         st.minimap_shape = shape;
+                        st.settings_dirty = true;
                     }
                 }
                 st.context_menu = None;
@@ -991,6 +1137,7 @@ pub fn on_screen_drag(
     }
     if st.slider_dragging {
         st.view_blocks = zoom_slider_view(mouse[1], FULLMAP_TOP, map_h);
+        st.settings_dirty = true;
         st.context_menu = None;
         *canceled = true;
         return;
@@ -2467,6 +2614,7 @@ fn set_customize_slider(st: &mut MinimapState, row: usize, mx: f32, track: [f32;
     } else {
         st.button_tint_strength = frac * 100.0;
     }
+    st.settings_dirty = true;
 }
 
 fn marks_max_rows(panel_h: f32) -> usize {
